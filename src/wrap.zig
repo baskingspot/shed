@@ -1,0 +1,738 @@
+//! Run one Zig invocation against a managed per-checkout local cache.
+//!
+//! The wrapper picks the checkout's build root, takes a lease on its cache,
+//! points `ZIG_LOCAL_CACHE_DIR` at it, seeds a new cache from a sibling of the
+//! same repository, and runs the real Zig binary with stdio inherited. The
+//! lease is released when Zig exits.
+
+const std = @import("std");
+const ascii = std.ascii;
+const Io = std.Io;
+const Allocator = std.mem.Allocator;
+const EnvironMap = std.process.Environ.Map;
+const testing = std.testing;
+const builtin = @import("builtin");
+
+const stdx = @import("stdx");
+
+const gc = @import("gc.zig");
+const Record = @import("record.zig").Record;
+const seed = @import("seed.zig");
+const Store = @import("Store.zig");
+const tree = @import("tree.zig");
+const units = @import("units.zig");
+
+const log = std.log.scoped(.shed);
+
+pub const Request = struct {
+    io: Io,
+    alloc: Allocator,
+    env: *const EnvironMap,
+    /// Absolute current directory of the invocation.
+    cwd: []const u8,
+    /// Arguments after `zig` (or after the `shed zig` subcommand).
+    args: []const []const u8,
+    /// Path of this executable, for skipping our own shim on PATH.
+    self_exe: ?[]const u8 = null,
+    /// Real Zig binary to run. When null it is resolved from SHED_ZIG or PATH.
+    zig_exe: ?[]const u8 = null,
+    /// Overrides SHED_CACHE_DIR and the default root.
+    store_root: ?[]const u8 = null,
+    /// Diagnostics sink. Normal Zig output goes to inherited stdio.
+    out: *Io.Writer,
+};
+
+// ast-grep-ignore: public-struct-field-default -- options bag: defaults come from the environment
+pub const Policy = struct {
+    idle_days: u32 = Store.default_idle_days,
+    max_size: u64 = Store.default_max_size,
+    sweep_interval_ns: i64 = Store.default_sweep_interval_ns,
+    auto_gc: bool = true,
+};
+
+pub fn run(req: Request) !u8 {
+    const io = req.io;
+    const alloc = req.alloc;
+
+    const zig = try resolveZig(alloc, io, req.env, req.cwd, req.self_exe, req.zig_exe);
+
+    if (shouldPassThrough(req.env, req.args)) {
+        return spawnZig(alloc, io, zig, req.args, req.cwd, req.env, req.out);
+    }
+
+    const root = try checkoutRoot(alloc, io, req.cwd, req.args);
+    const key = try Store.keyFor(alloc, root);
+
+    const raw_store_root = req.store_root orelse try Store.defaultRoot(alloc, req.env);
+    const store_root = try makeAbsolute(alloc, req.cwd, raw_store_root);
+    var store: Store = .init(alloc, io, store_root);
+    try store.ensure();
+
+    var lease = try store.acquireSharedLease(key);
+    defer lease.release();
+
+    const cache_dir = try store.cacheDir(alloc, key);
+    try Io.Dir.cwd().createDirPath(io, cache_dir);
+
+    const incremental = argRequestsIncremental(req.args);
+    const now_ns = wallNs(io);
+
+    var rec: Record = blk: {
+        if (store.readRecord(alloc, key)) |existing| break :blk existing;
+        const repo = repoId(alloc, io, root);
+        const fresh: Record = .{
+            .checkout = root,
+            .repo = repo,
+            .created_ns = now_ns,
+            .last_used_ns = now_ns,
+            .incremental = incremental,
+        };
+        try store.writeRecord(key, fresh);
+        break :blk fresh;
+    };
+    rec.checkout = root;
+    rec.last_used_ns = now_ns;
+
+    if (incremental and !rec.incremental) {
+        unshareHardlinks(alloc, io, cache_dir) catch |err| {
+            std.log.debug("unshare before incremental build failed: {t}", .{err});
+        };
+        rec.incremental = true;
+    }
+    try store.writeRecord(key, rec);
+
+    if (!rec.incremental and !incremental and seed.cacheIsEmpty(alloc, io, cache_dir)) {
+        _ = seed.fromSibling(&store, alloc, key, rec);
+    }
+
+    maybeSweep(&store, alloc, req.env, req.out, now_ns);
+
+    var child_env = try req.env.clone(alloc);
+    try child_env.put("ZIG_LOCAL_CACHE_DIR", cache_dir);
+    try child_env.put("SHED_ACTIVE", "1");
+    try child_env.put("SHED_ZIG", zig);
+    try child_env.put("SHED_CACHE_DIR", store_root);
+
+    const code = try spawnZig(alloc, io, zig, req.args, req.cwd, &child_env, req.out);
+
+    rec.last_used_ns = wallNs(io);
+    try store.writeRecord(key, rec);
+    return code;
+}
+
+fn shouldPassThrough(env: *const EnvironMap, args: []const []const u8) bool {
+    if (env.get("SHED_DISABLE")) |value| {
+        if (std.mem.eql(u8, value, "1") or std.mem.eql(u8, value, "true")) return true;
+    }
+    if (env.get("SHED_ACTIVE")) |value| {
+        if (std.mem.eql(u8, value, "1")) return true;
+    }
+    for (args) |arg| {
+        if (std.mem.eql(u8, arg, "--cache-dir") or
+            std.mem.startsWith(u8, arg, "--cache-dir=")) return true;
+    }
+    if (args.len == 0) return true;
+    if (std.mem.eql(u8, args[0], "--help") or std.mem.eql(u8, args[0], "-h") or
+        std.mem.eql(u8, args[0], "--version") or std.mem.eql(u8, args[0], "-v"))
+        return true;
+    for (args) |arg| {
+        if (arg.len == 0 or arg[0] == '-') continue;
+        return isCachelessCommand(arg);
+    }
+    return true;
+}
+
+fn isCachelessCommand(command: []const u8) bool {
+    const cacheless = [_][]const u8{
+        "version", "env", "targets", "fmt", "ast-check", "init", "fetch", "libc", "help", "reduce",
+    };
+    for (cacheless) |name| {
+        if (std.mem.eql(u8, command, name)) return true;
+    }
+    return false;
+}
+
+fn argRequestsIncremental(args: []const []const u8) bool {
+    for (args) |arg| {
+        if (std.mem.eql(u8, arg, "-fincremental") or
+            std.mem.eql(u8, arg, "--incremental")) return true;
+    }
+    return false;
+}
+
+pub fn resolveZig(
+    alloc: Allocator,
+    io: Io,
+    env: *const EnvironMap,
+    cwd: []const u8,
+    self_exe: ?[]const u8,
+    explicit: ?[]const u8,
+) ![]const u8 {
+    if (explicit) |path| {
+        if (path.len > 0) return path;
+    }
+    if (env.get("SHED_ZIG")) |path| {
+        if (path.len > 0) return path;
+    }
+    const path_var = env.get("PATH") orelse return error.ZigNotFound;
+    const self_real: ?[]const u8 = if (self_exe) |path|
+        Io.Dir.cwd().realPathFileAlloc(io, path, alloc) catch null
+    else
+        null;
+    const exe_name: []const u8 = if (builtin.os.tag == .windows) "zig.exe" else "zig";
+
+    var it = std.mem.splitScalar(u8, path_var, if (builtin.os.tag == .windows) ';' else ':');
+    while (it.next()) |dir| {
+        if (dir.len == 0) continue;
+        const base = if (Io.Dir.path.isAbsolute(dir))
+            dir
+        else
+            try Io.Dir.path.join(alloc, &.{ cwd, dir });
+        const candidate = try Io.Dir.path.join(alloc, &.{ base, exe_name });
+        Io.Dir.cwd().access(io, candidate, .{
+            .execute = true,
+            .follow_symlinks = true,
+        }) catch continue;
+        if (self_real) |self_path| {
+            const candidate_real = Io.Dir.cwd().realPathFileAlloc(
+                io,
+                candidate,
+                alloc,
+            ) catch continue;
+            if (std.mem.eql(u8, candidate_real, self_path)) continue;
+        }
+        return candidate;
+    }
+    return error.ZigNotFound;
+}
+
+pub fn checkoutRoot(
+    alloc: Allocator,
+    io: Io,
+    cwd: []const u8,
+    args: []const []const u8,
+) ![]const u8 {
+    if (buildFileRoot(alloc, io, cwd, args)) |root| return root;
+
+    var dir: []const u8 = cwd;
+    while (true) {
+        const candidate = try Io.Dir.path.join(alloc, &.{ dir, "build.zig" });
+        if (tree.exists(io, candidate)) {
+            return Io.Dir.cwd().realPathFileAlloc(io, dir, alloc) catch dir;
+        }
+        const parent = Io.Dir.path.dirname(dir) orelse return canonicalDir(alloc, io, cwd);
+        if (std.mem.eql(u8, parent, dir)) return canonicalDir(alloc, io, cwd);
+        dir = parent;
+    }
+}
+
+fn canonicalDir(alloc: Allocator, io: Io, path: []const u8) []const u8 {
+    return Io.Dir.cwd().realPathFileAlloc(io, path, alloc) catch path;
+}
+
+fn buildFileRoot(alloc: Allocator, io: Io, cwd: []const u8, args: []const []const u8) ?[]const u8 {
+    var i: usize = 0;
+    var found: ?[]const u8 = null;
+    while (i < args.len) : (i += 1) {
+        const arg = args[i];
+        if (std.mem.eql(u8, arg, "--build-file")) {
+            if (i + 1 < args.len) {
+                found = args[i + 1];
+                break;
+            }
+        } else if (std.mem.startsWith(u8, arg, "--build-file=")) {
+            found = arg["--build-file=".len..];
+            break;
+        }
+    }
+    const build_file = found orelse return null;
+    const resolved = Io.Dir.path.resolveAlloc(alloc, &.{ cwd, build_file }) catch return null;
+    const dir = Io.Dir.path.dirname(resolved) orelse return null;
+    return canonicalDir(alloc, io, dir);
+}
+
+fn makeAbsolute(alloc: Allocator, cwd: []const u8, path: []const u8) ![]const u8 {
+    if (Io.Dir.path.isAbsolute(path)) return Io.Dir.path.resolveAlloc(alloc, &.{path});
+    return Io.Dir.path.resolveAlloc(alloc, &.{ cwd, path });
+}
+
+pub fn wallNs(io: Io) i64 {
+    return @intCast(Io.Timestamp.now(io, .real).nanoseconds);
+}
+
+fn spawnZig(
+    alloc: Allocator,
+    io: Io,
+    zig: []const u8,
+    args: []const []const u8,
+    cwd: []const u8,
+    env: *const EnvironMap,
+    out: *Io.Writer,
+) !u8 {
+    var argv: std.ArrayList([]const u8) = .empty;
+    try argv.append(alloc, zig);
+    try argv.appendSlice(alloc, args);
+
+    var child = try std.process.spawn(io, .{
+        .argv = argv.items,
+        .cwd = .{ .path = cwd },
+        .environ_map = env,
+    });
+    const term = try child.wait(io);
+    return switch (term) {
+        .exited => |code| code,
+        else => blk: {
+            out.print("shed: zig {f}\n", .{term}) catch |err| {
+                log.debug("term report failed: {t}", .{err});
+            };
+            break :blk 1;
+        },
+    };
+}
+
+pub fn policyFromEnv(env: *const EnvironMap, out: *Io.Writer) Policy {
+    var policy: Policy = .{};
+    if (env.get("SHED_NO_GC")) |value| {
+        if (std.mem.eql(u8, value, "1") or std.mem.eql(u8, value, "true")) policy.auto_gc = false;
+    }
+    if (env.get("SHED_IDLE_DAYS")) |value| {
+        if (stdx.fmt.atoi(u32, value)) |days| {
+            policy.idle_days = days;
+        } else |_| {
+            warn(out, "shed: ignoring SHED_IDLE_DAYS={s}\n", value);
+        }
+    }
+    if (env.get("SHED_MAX_SIZE")) |value| {
+        if (units.parseSize(value)) |size| {
+            policy.max_size = size;
+        } else |_| {
+            warn(out, "shed: ignoring SHED_MAX_SIZE={s}\n", value);
+        }
+    }
+    if (env.get("SHED_GC_INTERVAL")) |value| {
+        if (stdx.time.Duration.parse(value)) |duration| {
+            const nanos: i96 = duration.toStd().nanoseconds;
+            if (nanos >= 0 and nanos <= std.math.maxInt(i64)) {
+                policy.sweep_interval_ns = @intCast(nanos);
+            } else {
+                warn(out, "shed: ignoring SHED_GC_INTERVAL={s}\n", value);
+            }
+        } else |_| {
+            warn(out, "shed: ignoring SHED_GC_INTERVAL={s}\n", value);
+        }
+    }
+    return policy;
+}
+
+fn warn(out: *Io.Writer, comptime text: []const u8, value: []const u8) void {
+    out.print(text, .{value}) catch |err| log.debug("warn failed: {t}", .{err});
+}
+
+fn maybeSweep(
+    store: *Store,
+    alloc: Allocator,
+    env: *const EnvironMap,
+    out: *Io.Writer,
+    now_ns: i64,
+) void {
+    const policy = policyFromEnv(env, out);
+    if (!policy.auto_gc) return;
+    if (!store.sweepDue(alloc, policy.sweep_interval_ns, now_ns)) return;
+
+    const sweep_lock = (store.tryAcquireSweepLock(alloc) catch return) orelse return;
+    defer store.unlockFile(sweep_lock);
+
+    const stats = gc.collect(store, alloc, .{
+        .idle_days = policy.idle_days,
+        .max_size = policy.max_size,
+    }, now_ns) catch return;
+    store.markSwept() catch |err| log.debug("sweep stamp was not written: {t}", .{err});
+    if (stats.removals.len == 0) return;
+
+    var size_buf: [64]u8 = undefined;
+    var size_writer: Io.Writer = .fixed(&size_buf);
+    units.writeSize(&size_writer, stats.removed_bytes) catch |err| {
+        log.debug("size format failed: {t}", .{err});
+    };
+    out.print("shed: removed {d} cache{s} ({s})\n", .{
+        stats.removals.len,
+        if (stats.removals.len == 1) "" else "s",
+        size_writer.buffered(),
+    }) catch |err| log.debug("sweep report failed: {t}", .{err});
+}
+
+fn repoId(alloc: Allocator, io: Io, root: []const u8) ?[]const u8 {
+    if (!hasGitDir(alloc, io, root)) return null;
+    const result = std.process.run(alloc, io, .{
+        .argv = &.{ "git", "-C", root, "rev-parse", "--path-format=absolute", "--git-common-dir" },
+        .stdout_limit = .limited(4096),
+        .stderr_limit = .limited(1024),
+    }) catch return null;
+    switch (result.term) {
+        .exited => |code| if (code != 0) return null,
+        else => return null,
+    }
+    const trimmed = std.mem.trim(u8, result.stdout, " \t\r\n");
+    if (trimmed.len == 0) return null;
+    if (Io.Dir.path.isAbsolute(trimmed)) return alloc.dupe(u8, trimmed) catch null;
+    return Io.Dir.path.resolveAlloc(alloc, &.{ root, trimmed }) catch null;
+}
+
+fn hasGitDir(alloc: Allocator, io: Io, root: []const u8) bool {
+    var dir: []const u8 = root;
+    while (true) {
+        const candidate = Io.Dir.path.join(alloc, &.{ dir, ".git" }) catch return false;
+        if (tree.exists(io, candidate)) return true;
+        const parent = Io.Dir.path.dirname(dir) orelse return false;
+        if (std.mem.eql(u8, parent, dir)) return false;
+        dir = parent;
+    }
+}
+
+/// Copy every hardlinked file under `cache/o` to a fresh inode. Incremental
+/// compilations rewrite their output directory in place, so a cache that runs
+/// one must not share an inode with any other.
+fn unshareHardlinks(alloc: Allocator, io: Io, cache_dir: []const u8) !void {
+    const o_dir = try Io.Dir.path.join(alloc, &.{ cache_dir, "o" });
+    var dir = Io.Dir.cwd().openDir(io, o_dir, .{ .iterate = true }) catch |err| switch (err) {
+        error.FileNotFound => return,
+        else => return err,
+    };
+    defer dir.close(io);
+
+    var walker = try dir.walk(alloc);
+    defer walker.deinit();
+    while (try walker.next(io)) |entry| {
+        if (entry.kind != .file) continue;
+        const stat = entry.dir.statFile(io, entry.basename, .{}) catch continue;
+        if (stat.nlink <= 1) continue;
+        const path = try Io.Dir.path.join(alloc, &.{ o_dir, entry.path });
+        const parent = Io.Dir.path.dirname(path) orelse o_dir;
+        const base = Io.Dir.path.basename(path);
+        var random: [8]u8 = undefined;
+        io.random(&random);
+        const temp_name = try alloc.print("{s}.shed-unshare-{s}", .{
+            base,
+            std.fmt.bytesToHex(random, .lower),
+        });
+        const temp_path = try Io.Dir.path.join(alloc, &.{ parent, temp_name });
+        Io.Dir.copyFile(Io.Dir.cwd(), path, Io.Dir.cwd(), temp_path, io, .{
+            .replace = false,
+            .make_path = false,
+        }) catch continue;
+        Io.Dir.renameAbsolute(temp_path, path, io) catch {
+            Io.Dir.cwd().deleteFile(io, temp_path) catch |err| {
+                log.debug("temp link was not removed: {t}", .{err});
+            };
+            continue;
+        };
+    }
+}
+
+fn testEnv(alloc: Allocator) !EnvironMap {
+    var env: EnvironMap = .init(alloc);
+    try env.put("SHED_NO_GC", "1");
+    try env.put("ZIG_LOCAL_CACHE_DIR", "/parent/cache");
+    return env;
+}
+
+fn writeFakeZig(io: Io, path: []const u8, exit_code: u8) !void {
+    const script = try std.heap.page_allocator.print("#!/bin/sh\n" ++
+        "printf 'local=%s\\n' \"${{ZIG_LOCAL_CACHE_DIR}}\" > \"$FAKE_ZIG_LOG\"\n" ++
+        "printf 'active=%s\\n' \"${{SHED_ACTIVE}}\" >> \"$FAKE_ZIG_LOG\"\n" ++
+        "printf 'args=%s\\n' \"$*\" >> \"$FAKE_ZIG_LOG\"\n" ++
+        "exit {d}\n", .{exit_code});
+    defer std.heap.page_allocator.free(script);
+    try Io.Dir.cwd().writeFile(io, .{
+        .sub_path = path,
+        .data = script,
+        .flags = .{ .permissions = .executable_file },
+    });
+}
+
+fn writeBlankProject(alloc: Allocator, io: Io, dir: []const u8) !void {
+    try Io.Dir.cwd().createDirPath(io, dir);
+    try Io.Dir.cwd().writeFile(io, .{
+        .sub_path = try Io.Dir.path.join(alloc, &.{ dir, "build.zig" }),
+        .data = "",
+    });
+}
+
+fn readLog(alloc: Allocator, io: Io, path: []const u8) ![]u8 {
+    return Io.Dir.cwd().readFileAlloc(io, path, alloc, .limited(64 * 1024));
+}
+
+test "wrap runs the real zig with a managed local cache and lease" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const alloc = arena_state.allocator();
+    const io = testing.io;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", alloc);
+    const project = try Io.Dir.path.join(alloc, &.{ root, "project" });
+    try writeBlankProject(alloc, io, project);
+    const fake_zig = try Io.Dir.path.join(alloc, &.{ root, "fake-zig" });
+    try writeFakeZig(io, fake_zig, 0);
+    const log_path = try Io.Dir.path.join(alloc, &.{ root, "zig.log" });
+    const store_root = try Io.Dir.path.join(alloc, &.{ root, "shed" });
+
+    var env = try testEnv(alloc);
+    try env.put("FAKE_ZIG_LOG", log_path);
+    var out_buf: [4096]u8 = undefined;
+    var out_writer: Io.Writer = .fixed(&out_buf);
+
+    const code = try run(.{
+        .io = io,
+        .alloc = alloc,
+        .env = &env,
+        .cwd = project,
+        .args = &.{ "build", "--summary", "all" },
+        .zig_exe = fake_zig,
+        .store_root = store_root,
+        .out = &out_writer,
+    });
+    try testing.expectEqual(@as(u8, 0), code);
+
+    const zig_log = try readLog(alloc, io, log_path);
+    const key = try Store.keyFor(alloc, project);
+    var store: Store = .init(alloc, io, store_root);
+    const cache = try store.cacheDir(alloc, key);
+    const expected_local = try alloc.print("local={s}\n", .{cache});
+    try testing.expect(std.mem.find(u8, zig_log, expected_local) != null);
+    try testing.expect(std.mem.find(u8, zig_log, "active=1\n") != null);
+    try testing.expect(std.mem.find(u8, zig_log, "args=build --summary all\n") != null);
+
+    const rec = store.readRecord(alloc, key) orelse return error.TestUnexpectedResult;
+    try testing.expectEqualStrings(project, rec.checkout);
+    try testing.expect(rec.last_used_ns > 0);
+    try testing.expect(tree.exists(io, cache));
+}
+
+test "wrap passes through when --cache-dir is given" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const alloc = arena_state.allocator();
+    const io = testing.io;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", alloc);
+    const project = try Io.Dir.path.join(alloc, &.{ root, "project" });
+    try writeBlankProject(alloc, io, project);
+    const fake_zig = try Io.Dir.path.join(alloc, &.{ root, "fake-zig" });
+    try writeFakeZig(io, fake_zig, 0);
+    const log_path = try Io.Dir.path.join(alloc, &.{ root, "zig.log" });
+    const store_root = try Io.Dir.path.join(alloc, &.{ root, "shed" });
+
+    var env = try testEnv(alloc);
+    try env.put("FAKE_ZIG_LOG", log_path);
+    var out_buf: [1024]u8 = undefined;
+    var out_writer: Io.Writer = .fixed(&out_buf);
+
+    const code = try run(.{
+        .io = io,
+        .alloc = alloc,
+        .env = &env,
+        .cwd = project,
+        .args = &.{ "build", "--cache-dir", "/tmp/elsewhere" },
+        .zig_exe = fake_zig,
+        .store_root = store_root,
+        .out = &out_writer,
+    });
+    try testing.expectEqual(@as(u8, 0), code);
+
+    const zig_log = try readLog(alloc, io, log_path);
+    try testing.expect(std.mem.find(u8, zig_log, "local=/parent/cache\n") != null);
+    try testing.expect(std.mem.find(u8, zig_log, "active=\n") != null);
+    try testing.expect(
+        std.mem.find(u8, zig_log, "args=build --cache-dir /tmp/elsewhere\n") != null,
+    );
+    try testing.expect(!tree.exists(io, store_root));
+}
+
+test "wrap returns the child exit code" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const alloc = arena_state.allocator();
+    const io = testing.io;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", alloc);
+    const project = try Io.Dir.path.join(alloc, &.{ root, "project" });
+    try writeBlankProject(alloc, io, project);
+    const fake_zig = try Io.Dir.path.join(alloc, &.{ root, "fake-zig" });
+    try writeFakeZig(io, fake_zig, 7);
+    const log_path = try Io.Dir.path.join(alloc, &.{ root, "zig.log" });
+
+    var env = try testEnv(alloc);
+    try env.put("FAKE_ZIG_LOG", log_path);
+    var out_buf: [1024]u8 = undefined;
+    var out_writer: Io.Writer = .fixed(&out_buf);
+
+    const code = try run(.{
+        .io = io,
+        .alloc = alloc,
+        .env = &env,
+        .cwd = project,
+        .args = &.{"build"},
+        .zig_exe = fake_zig,
+        .store_root = try Io.Dir.path.join(alloc, &.{ root, "shed" }),
+        .out = &out_writer,
+    });
+    try testing.expectEqual(@as(u8, 7), code);
+}
+
+test "wrap auto-collects once when the sweep is due" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const alloc = arena_state.allocator();
+    const io = testing.io;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", alloc);
+    const project = try Io.Dir.path.join(alloc, &.{ root, "project" });
+    try writeBlankProject(alloc, io, project);
+    const fake_zig = try Io.Dir.path.join(alloc, &.{ root, "fake-zig" });
+    try writeFakeZig(io, fake_zig, 0);
+    const log_path = try Io.Dir.path.join(alloc, &.{ root, "zig.log" });
+    const store_root = try Io.Dir.path.join(alloc, &.{ root, "shed" });
+
+    var store: Store = .init(alloc, io, store_root);
+    try store.ensure();
+    const gone = try Io.Dir.path.join(alloc, &.{ root, "gone" });
+    const gone_key = try Store.keyFor(alloc, gone);
+    var lease = try store.acquireSharedLease(gone_key);
+    lease.release();
+    try store.writeRecord(gone_key, .{
+        .checkout = gone,
+        .created_ns = 1,
+        .last_used_ns = 1,
+    });
+
+    var env = try testEnv(alloc);
+    _ = env.orderedRemove("SHED_NO_GC");
+    try env.put("FAKE_ZIG_LOG", log_path);
+    var out_buf: [4096]u8 = undefined;
+    var out_writer: Io.Writer = .fixed(&out_buf);
+
+    const code = try run(.{
+        .io = io,
+        .alloc = alloc,
+        .env = &env,
+        .cwd = project,
+        .args = &.{"build"},
+        .zig_exe = fake_zig,
+        .store_root = store_root,
+        .out = &out_writer,
+    });
+    try testing.expectEqual(@as(u8, 0), code);
+    try testing.expect(!tree.exists(io, try store.entryDir(alloc, gone_key)));
+    try testing.expect(std.mem.find(u8, out_writer.buffered(), "removed 1 cache") != null);
+    try testing.expect(store.sweepDue(alloc, Store.default_sweep_interval_ns, wallNs(io)) == false);
+}
+
+test "wrap unshares hardlinked outputs before an incremental build" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const alloc = arena_state.allocator();
+    const io = testing.io;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", alloc);
+    const project = try Io.Dir.path.join(alloc, &.{ root, "project" });
+    try writeBlankProject(alloc, io, project);
+    const fake_zig = try Io.Dir.path.join(alloc, &.{ root, "fake-zig" });
+    try writeFakeZig(io, fake_zig, 0);
+    const log_path = try Io.Dir.path.join(alloc, &.{ root, "zig.log" });
+    const store_root = try Io.Dir.path.join(alloc, &.{ root, "shed" });
+
+    var env = try testEnv(alloc);
+    try env.put("FAKE_ZIG_LOG", log_path);
+    var out_buf: [1024]u8 = undefined;
+    var out_writer: Io.Writer = .fixed(&out_buf);
+
+    const first = try run(.{
+        .io = io,
+        .alloc = alloc,
+        .env = &env,
+        .cwd = project,
+        .args = &.{"build"},
+        .zig_exe = fake_zig,
+        .store_root = store_root,
+        .out = &out_writer,
+    });
+    try testing.expectEqual(@as(u8, 0), first);
+
+    var store: Store = .init(alloc, io, store_root);
+    const key = try Store.keyFor(alloc, project);
+    const cache = try store.cacheDir(alloc, key);
+    const o_dir = try Io.Dir.path.join(alloc, &.{ cache, "o", "abcd" });
+    try Io.Dir.cwd().createDirPath(io, o_dir);
+    const shared_path = try Io.Dir.path.join(alloc, &.{ o_dir, "binary" });
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = shared_path, .data = "binary-bytes" });
+    const other = try Io.Dir.path.join(alloc, &.{ root, "other-link" });
+    try Io.Dir.hardLink(Io.Dir.cwd(), shared_path, Io.Dir.cwd(), other, io, .{});
+    const before = try Io.Dir.cwd().statFile(io, shared_path, .{});
+    try testing.expectEqual(@as(u32, 2), before.nlink);
+
+    const second = try run(.{
+        .io = io,
+        .alloc = alloc,
+        .env = &env,
+        .cwd = project,
+        .args = &.{ "build", "-fincremental" },
+        .zig_exe = fake_zig,
+        .store_root = store_root,
+        .out = &out_writer,
+    });
+    try testing.expectEqual(@as(u8, 0), second);
+
+    const after = try Io.Dir.cwd().statFile(io, shared_path, .{});
+    try testing.expectEqual(@as(u32, 1), after.nlink);
+    const rec = store.readRecord(alloc, key) orelse return error.TestUnexpectedResult;
+    try testing.expect(rec.incremental);
+}
+
+test "policy reads the environment" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const alloc = arena_state.allocator();
+    var env: EnvironMap = .init(alloc);
+    try env.put("SHED_NO_GC", "1");
+    try env.put("SHED_IDLE_DAYS", "3");
+    try env.put("SHED_MAX_SIZE", "5G");
+    try env.put("SHED_GC_INTERVAL", "30m");
+    var buf: [256]u8 = undefined;
+    var out: Io.Writer = .fixed(&buf);
+    const policy = policyFromEnv(&env, &out);
+    try testing.expectEqual(false, policy.auto_gc);
+    try testing.expectEqual(@as(u32, 3), policy.idle_days);
+    try testing.expectEqual(@as(u64, 5 * 1024 * 1024 * 1024), policy.max_size);
+    try testing.expectEqual(@as(i64, 30 * 60 * 1_000_000_000), policy.sweep_interval_ns);
+    try testing.expectEqual(@as(usize, 0), out.buffered().len);
+}
+
+test "policy ignores a bad value and keeps the rest" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const alloc = arena_state.allocator();
+    var env: EnvironMap = .init(alloc);
+    try env.put("SHED_IDLE_DAYS", "nope");
+    try env.put("SHED_MAX_SIZE", "2G");
+    var buf: [256]u8 = undefined;
+    var out: Io.Writer = .fixed(&buf);
+    const policy = policyFromEnv(&env, &out);
+    try testing.expectEqual(Store.default_idle_days, policy.idle_days);
+    try testing.expectEqual(@as(u64, 2 * 1024 * 1024 * 1024), policy.max_size);
+    try testing.expectStringStartsWith(out.buffered(), "shed: ignoring SHED_IDLE_DAYS=nope");
+}

@@ -1,0 +1,97 @@
+# shed
+
+Keep Zig's local build caches per checkout, deduplicated, and collected.
+
+Zig never collects its local cache, and pointing every checkout at one cache directory makes worktrees block each other on the same manifest file. `shed` gives each checkout its own local cache under one managed root. It seeds a new checkout from a sibling of the same git repository, hardlinks identical outputs through a content store, and removes caches whose checkout is gone, that went idle, or that push the total past a budget.
+
+```sh
+shed zig build
+shed status
+shed gc
+```
+
+This project is incubating. It is unstable, and its interface will change.
+
+## What it does
+
+`shed zig <args>` sets `ZIG_LOCAL_CACHE_DIR` to
+`$SHED_CACHE_DIR/worktrees/v1/<checkout digest>/cache` and runs the real `zig`
+with stdio inherited. Each checkout has its own manifest directory, so two
+checkouts of one repository do not wait on each other's manifest locks.
+
+A checkout with no manifests yet copies them, and its configuration blobs, from
+the most recently used sibling cache of the same git repository, and hardlinks
+that sibling's `o/` outputs. Unchanged build steps hit on the first build.
+Manifests are copied, never linked, and they are copied after outputs so an
+interrupted seed cannot leave a manifest naming an output that does not exist.
+
+`shed gc` removes a checkout cache when its checkout directory is gone, when its
+last build is older than 14 days, or when the managed total passes 20 GiB,
+oldest first. A build holds a shared lease on its cache for its lifetime.
+Collection takes the lease exclusive without waiting, skips a busy cache, and
+holds a sweep lock so only one collector runs at a time.
+
+`shed dedupe` hashes files under `o/` that share a size with another file and
+hardlinks identical contents through `store/v1`. A digest directory name does
+not prove equal bytes: the same `o/<digest>` in two checkouts can differ because
+debug information records the build path.
+
+`shed setup` links `$SHED_CACHE_DIR/bin/zig` to the shed executable and prints
+the `PATH` line. Invoked as `zig`, shed wraps every invocation.
+
+## Build it
+
+```sh
+zig build -Doptimize=ReleaseFast
+./zig-out/bin/shed help
+```
+
+## Commands
+
+```text
+shed zig <args...>          Run zig with a managed per-checkout local cache
+shed gc [options]           Remove caches whose checkout is gone, idle, or over budget
+shed dedupe [options]       Hardlink identical outputs across caches
+shed status                 List managed caches
+shed setup                  Install a zig shim and print PATH instructions
+shed version                Print the version
+shed help                   Show usage
+```
+
+`gc` accepts `-n`/`--dry-run`, `--idle-days DAYS`, and `--max-size SIZE`. `dedupe` accepts `-n`/`--dry-run`.
+
+## Environment
+
+- `SHED_CACHE_DIR` sets the managed root. It defaults to `$XDG_CACHE_HOME/shed`, else `~/.cache/shed`.
+- `SHED_ZIG` names the real Zig binary when `shed` is the only `zig` on `PATH`.
+- `SHED_NO_GC=1` disables automatic collection during builds.
+- `SHED_IDLE_DAYS` and `SHED_MAX_SIZE` set the idle window and total budget, defaulting to 14 and 20GiB.
+- `SHED_GC_INTERVAL` sets the minimum time between automatic sweeps, defaulting to 1h. Sizes take binary suffixes: `K`, `M`, `G`, `T`.
+
+## Layout
+
+```text
+$SHED_CACHE_DIR/
+  worktrees/v1/<checkout digest>/cache/        ZIG_LOCAL_CACHE_DIR for that checkout
+  worktrees/v1/<checkout digest>/record.json   checkout path, repo id, last use
+  worktrees/v1/<checkout digest>/lease.lock    shared by builds, exclusive for collection
+  worktrees/v1/.coordination                    gate between lease acquisition and removal
+  worktrees/v1/.trash/                          caches renamed aside before deletion
+  store/v1/<xx>/<blake3>                        hardlink blobs shared across caches
+  bin/zig                                       optional shim installed by `shed setup`
+```
+
+## Limits
+
+- Only caches under `SHED_CACHE_DIR` are collected. The shared Zig global cache and package directory stay untouched. A cold build-runner or `compiler_rt` compile in the shared global cache can still make other builds wait on its manifest; local caches no longer contribute to that.
+- Whole-cache compilations replace `o/<digest>` by rename and never write inside it, so hardlinking those outputs is safe. `-fincremental` writes outputs in place; shed detects the flag, copies this cache's linked outputs apart, and marks the cache non-shareable. A `build.zig` that sets `compile.incremental = true` is invisible to the wrapper; do not share such a cache.
+- ZIR files under `z/` are never copied or linked. Zig rewrites them in place and records the source inode and mtime, so they never transfer between checkouts.
+- Linux and macOS are tested. Windows builds compile; `shed setup` needs symlink permission there.
+
+## Work on it
+
+Direnv loads the dev shell. `just ci` runs the tests and lint. `just package` builds the Nix package offline, and `just zon2nix` regenerates `build.zig.zon.nix` after a dependency bump.
+
+## License
+
+MIT. See `LICENSE`.
