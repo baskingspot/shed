@@ -2,7 +2,7 @@
 
 Keep Zig's local build caches per checkout, deduplicated, and collected.
 
-Zig never collects its local cache, and pointing every checkout at one cache directory makes worktrees block each other on the same manifest file. `shed` gives each checkout its own local cache under one managed root. It seeds a new checkout from a sibling of the same git repository, hardlinks identical outputs through a content store, and removes caches whose checkout is gone, that went idle, or that push the total past a budget.
+Zig never collects its local cache, and pointing every checkout at one cache directory makes worktrees block each other on the same manifest file. `shed` gives each checkout its own local cache under one managed root. It seeds a new checkout from a sibling of the same git repository, hardlinks identical outputs through a content store, and removes caches whose checkout is gone, whose last build is old, or whose total passes a budget.
 
 ```sh
 shed zig build
@@ -86,7 +86,7 @@ $SHED_CACHE_DIR/
 - Only caches under `SHED_CACHE_DIR` are collected. The shared Zig global cache and package directory stay untouched. A cold build-runner or `compiler_rt` compile in the shared global cache can still make other builds wait on its manifest; local caches no longer contribute to that.
 - Whole-cache compilations replace `o/<digest>` by rename and never write inside it, so hardlinking those outputs is safe. `-fincremental` writes outputs in place; shed detects the flag, copies this cache's linked outputs apart, and marks the cache non-shareable. A `build.zig` that sets `compile.incremental = true` is invisible to the wrapper; do not share such a cache.
 - ZIR files under `z/` are never copied or linked. Zig rewrites them in place and records the source inode and mtime, so they never transfer between checkouts.
-- Linux and macOS are tested. Windows builds compile; `shed setup` needs symlink permission there.
+- Linux and macOS are supported. The flake and release build those two systems.
 
 ## Work on it
 
