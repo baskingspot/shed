@@ -273,6 +273,11 @@ fn spawnZig(
     try argv.append(alloc, zig);
     try argv.appendSlice(alloc, args);
 
+    // Diagnostics collected before the build (warnings, a sweep summary) sit
+    // in the buffered stderr stream. Flush them before the child writes to the
+    // inherited descriptor, so the output keeps its order.
+    out.flush() catch |err| log.debug("diagnostic flush failed: {t}", .{err});
+
     var child = try std.process.spawn(io, .{
         .argv = argv.items,
         .cwd = .{ .path = cwd },

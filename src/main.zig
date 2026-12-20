@@ -12,6 +12,7 @@ const build_options = @import("build_options");
 
 const cli = @import("cli");
 const stdx = @import("stdx");
+const stdio = stdx.stdio;
 
 const dedupe = @import("dedupe.zig");
 const gc = @import("gc.zig");
@@ -73,23 +74,21 @@ pub fn main(init: std.process.Init) !u8 {
     const raw = try init.minimal.args.toSlice(alloc);
     const argv = try alloc.alloc([]const u8, raw.len);
     for (raw, 0..) |token, i| argv[i] = token;
+
+    // stdx.stdio owns the buffered stdout and stderr streams; both must be
+    // flushed before the process exits. The streams take no Io value and
+    // latch write errors, so callers never thread one.
+    const stdout = stdio.out.writer();
+    const stderr = stdio.err.writer();
+    defer stdio.flush();
+
     if (argv.len == 0) {
-        try stderrWrite(io, usage_text);
+        stderr.writeAll(usage_text) catch |err| log.debug("usage output failed: {t}", .{err});
         return 1;
     }
 
     const cwd = std.process.currentPathAlloc(io, alloc) catch ".";
     const self_exe = std.process.executablePathAlloc(io, alloc) catch null;
-
-    var stdout_buf: [8192]u8 = undefined;
-    var stdout_writer = Io.File.stdout().writer(io, &stdout_buf);
-    const stdout = &stdout_writer.interface;
-    defer stdout.flush() catch |err| log.debug("stdout flush failed: {t}", .{err});
-
-    var stderr_buf: [4096]u8 = undefined;
-    var stderr_writer = Io.File.stderr().writer(io, &stderr_buf);
-    const stderr = &stderr_writer.interface;
-    defer stderr.flush() catch |err| log.debug("stderr flush failed: {t}", .{err});
 
     const ctx: Context = .{
         .io = io,
@@ -104,13 +103,6 @@ pub fn main(init: std.process.Init) !u8 {
         };
         return 1;
     };
-}
-
-fn stderrWrite(io: Io, text: []const u8) !void {
-    var buf: [1024]u8 = undefined;
-    var w = Io.File.stderr().writer(io, &buf);
-    try w.interface.writeAll(text);
-    try w.interface.flush();
 }
 
 pub fn runCli(
