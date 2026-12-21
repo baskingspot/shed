@@ -176,7 +176,7 @@ fn runGc(ctx: Context, rest: []const []const u8, stdout: *Io.Writer, stderr: *Io
         .idle_days = policy.idle_days,
         .max_size = policy.max_size,
     };
-    var cursor = cli.Args.fromSlice(rest);
+    var cursor: cli.Args = .fromSlice(rest);
     while (cursor.next()) |tok| switch (tok) {
         .positional => |value| {
             try stderr.print("shed gc: unexpected argument '{s}'\n", .{value});
@@ -287,7 +287,7 @@ fn runGc(ctx: Context, rest: []const []const u8, stdout: *Io.Writer, stderr: *Io
 
 fn runDedupe(ctx: Context, rest: []const []const u8, stdout: *Io.Writer, stderr: *Io.Writer) !u8 {
     var opts: dedupe.Options = .{};
-    var cursor = cli.Args.fromSlice(rest);
+    var cursor: cli.Args = .fromSlice(rest);
     while (cursor.next()) |tok| switch (tok) {
         .positional => |value| {
             try stderr.print("shed dedupe: unexpected argument '{s}'\n", .{value});
@@ -336,7 +336,7 @@ fn runDedupe(ctx: Context, rest: []const []const u8, stdout: *Io.Writer, stderr:
 }
 
 fn runStatus(ctx: Context, rest: []const []const u8, stdout: *Io.Writer, stderr: *Io.Writer) !u8 {
-    var cursor = cli.Args.fromSlice(rest);
+    var cursor: cli.Args = .fromSlice(rest);
     while (cursor.next()) |tok| switch (tok) {
         .positional => |value| {
             try stderr.print("shed status: unexpected argument '{s}'\n", .{value});
@@ -424,7 +424,7 @@ fn pad(writer: *Io.Writer, text: []const u8, width: usize) !void {
 }
 
 fn runSetup(ctx: Context, rest: []const []const u8, stdout: *Io.Writer, stderr: *Io.Writer) !u8 {
-    var cursor = cli.Args.fromSlice(rest);
+    var cursor: cli.Args = .fromSlice(rest);
     while (cursor.next()) |tok| switch (tok) {
         .positional => |value| {
             try stderr.print("shed setup: unexpected argument '{s}'\n", .{value});

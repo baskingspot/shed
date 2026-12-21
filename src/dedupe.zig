@@ -226,7 +226,7 @@ fn hashFile(io: Io, path: []const u8) ![32]u8 {
     const file = try Io.Dir.cwd().openFile(io, path, .{ .mode = .read_only });
     defer file.close(io);
 
-    var hasher = Blake3.init(.{});
+    var hasher: Blake3 = .init(.{});
     var internal: [4096]u8 = undefined;
     var fr = file.reader(io, &internal);
     var chunk: [64 * 1024]u8 = undefined;
