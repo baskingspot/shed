@@ -38,8 +38,8 @@
             .hash = "cli-0.4.0-nGM5m7AQAQCI1x9m-vfTPk0vwfkSxK2Es2NdViVU0wFS",
         },
         .stdx = .{
-            .url = "https://baskingspot.dev/stdx/v0.9.0.tar.gz",
-            .hash = "stdx-0.9.0-CcWegtThFwARvox8LunoU1ss7b8GUI_gb_ci1qrwTxyJ",
+            .url = "https://baskingspot.dev/stdx/v0.10.0.tar.gz",
+            .hash = "stdx-0.10.0-CcWegm2UGACWmASE5OlTYptLDigU1dXf1qcrBuZW6Lm7",
         },
         // Lazy: only this repo's own tests use the runner.
         .testingx = .{
