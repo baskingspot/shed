@@ -17,7 +17,7 @@ read its module doc before changing a lock or a rename.
 
 Zig 0.17.1, the current stable. The flake is the tool contract, from
 `baskingspot/nix`: direnv loads the dev shell from `.envrc`, which provides Zig,
-`ziglint`, `zon2nix`, and the base tools. Nothing comes from the system PATH.
+`ziglint`, and the base tools. Nothing comes from the system PATH.
 The shell is already in it, so run commands directly. For another directory's
 dev shell, use `direnv exec <dir> <command>`. The justfile is the command
 interface: `just test`, `just lint`, `just package`, `just ci`. Run `just fmt`

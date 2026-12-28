@@ -90,7 +90,7 @@ $SHED_CACHE_DIR/
 
 ## Work on it
 
-Direnv loads the dev shell. `just ci` runs the tests and lint. `just package` builds the Nix package offline, and `just zon2nix` regenerates `build.zig.zon.nix` after a dependency bump.
+Direnv loads the dev shell. `just ci` runs the tests and lint. `just package` builds the Nix package offline, and `just nix-hash` prints the package-set hash to update in `nix/package.nix` after a dependency bump.
 
 ## License
 

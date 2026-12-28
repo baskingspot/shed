@@ -6,12 +6,6 @@
       url = "github:baskingspot/nix";
       inputs.nixpkgs.follows = "nixpkgs";
     };
-    # Generates build.zig.zon.nix (`just zon2nix`): the Zig dependencies,
-    # transitive ones included, as fixed-output fetches for the package.
-    zon2nix = {
-      url = "github:jcollie/zon2nix";
-      inputs.nixpkgs.follows = "nixpkgs";
-    };
   };
 
   outputs =
@@ -28,12 +22,16 @@
         {
           pkgs,
           config,
-          system,
           ...
         }:
+        let
+          # zigPackages and zigPackage, the package set and the derivation,
+          # are in the org overlay.
+          orgPkgs = pkgs.extend inputs.baskingspot.overlays.default;
+        in
         {
           packages = rec {
-            shed = pkgs.callPackage ./nix/package.nix { };
+            shed = orgPkgs.callPackage ./nix/package.nix { };
             default = shed;
           };
 
@@ -42,10 +40,6 @@
               config.devShells.base
               config.devShells."zig-0-17"
             ];
-
-            # zon2nix writes build.zig.zon.nix, which the Nix package builds
-            # from, so the dev shell can rebuild the package offline.
-            packages = [ inputs.zon2nix.packages.${system}.zon2nix ];
           };
         };
     };

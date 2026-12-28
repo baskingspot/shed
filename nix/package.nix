@@ -1,27 +1,28 @@
-# The shed package. The Zig dependencies come from build.zig.zon.nix
-# (`just zon2nix` regenerates it after a dependency bump), so the build needs
-# no network.
+# The shed package. The Zig dependencies are one directory from the shared
+# `zigPackages` fixed-output derivation: `zig build --fetch=all` assembles it,
+# and one hash covers every dependency. `just nix-hash` prints the new hash
+# after a bump.
 {
   lib,
-  stdenv,
-  callPackage,
   zig_0_17,
+  zigPackages,
+  zigPackage,
 }:
 let
-  # The version comes from build.zig.zon, which release-prep.py rewrites. If
-  # that line ever stops matching, this evaluation fails instead of shipping a
-  # stale version.
-  version = lib.head (
-    builtins.match ''[ ]*\.version = "([^"]+)".*'' (
-      lib.findFirst (line: lib.hasInfix ".version = " line) "" (
-        lib.splitString "\n" (builtins.readFile ../build.zig.zon)
-      )
-    )
-  );
+  packageSet = zigPackages {
+    zig = zig_0_17;
+    src = lib.fileset.toSource {
+      root = ../.;
+      fileset = lib.fileset.unions [
+        ../build.zig
+        ../build.zig.zon
+      ];
+    };
+    hash = "sha256-Q27nKdzt7wVickeLmJPOFRUf2CQpSQIuZIyAgO9faU0=";
+  };
 in
-stdenv.mkDerivation {
+zigPackage {
   pname = "shed";
-  inherit version;
   src = lib.fileset.toSource {
     root = ../.;
     fileset = lib.fileset.unions [
@@ -30,17 +31,13 @@ stdenv.mkDerivation {
       ../src
     ];
   };
-  nativeBuildInputs = [ zig_0_17.hook ];
-  zigBuildFlags = [
-    "-Dversion=${version}"
-    "--system"
-    "${callPackage ../build.zig.zon.nix { }}"
-  ];
+  zig = zig_0_17;
+  inherit packageSet;
+  passVersion = true;
   meta = {
     description = "Keep Zig's local build caches per checkout, deduplicated, and collected";
     homepage = "https://github.com/baskingspot/shed";
     license = lib.licenses.mit;
     mainProgram = "shed";
-    platforms = lib.platforms.unix;
   };
 }
