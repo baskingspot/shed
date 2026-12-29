@@ -1407,6 +1407,20 @@ test "overlay policy honors explicit global cache and off switch" {
 
     var env: EnvironMap = .init(alloc);
     try env.put("HOME", "/home/matt");
+
+    if (builtin.os.tag != .linux) {
+        try testing.expect(overlayLegacyRoot(alloc, &env, cwd) == null);
+        try env.put("ZIG_GLOBAL_CACHE_DIR", "/home/matt/.cache/zig");
+        try testing.expect(overlayLegacyRoot(alloc, &env, cwd) == null);
+        _ = env.orderedRemove("ZIG_GLOBAL_CACHE_DIR");
+        try env.put("SHED_GLOBAL_CACHE", "off");
+        try testing.expect(overlayLegacyRoot(alloc, &env, cwd) == null);
+        try env.put("XDG_CACHE_HOME", "/home/matt/.cache-custom");
+        _ = env.orderedRemove("SHED_GLOBAL_CACHE");
+        try testing.expect(overlayLegacyRoot(alloc, &env, cwd) == null);
+        return;
+    }
+
     const default_root = overlayLegacyRoot(alloc, &env, cwd) orelse
         return error.TestUnexpectedResult;
     try testing.expectEqualStrings("/home/matt/.cache/zig", default_root);
