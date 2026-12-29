@@ -361,9 +361,7 @@ fn seedShared(
     if (cold) {
         for (temps) |maybe_tmp| {
             const tmp = maybe_tmp orelse continue;
-            cwd.deleteTree(io, tmp) catch |err| {
-                log.debug("seed temp dir was not removed: {t}", .{err});
-            };
+            try cwd.deleteTree(io, tmp);
             try cwd.createDirPath(io, tmp);
         }
     }
@@ -432,9 +430,7 @@ fn seedTool(
         };
     }
     if (cold) {
-        cwd.deleteTree(io, tmp) catch |err| {
-            log.debug("seed temp dir was not removed: {t}", .{err});
-        };
+        try cwd.deleteTree(io, tmp);
         try cwd.createDirPath(io, tmp);
         try cwd.createDirPath(io, tmp_h);
         try cwd.createDirPath(io, tmp_z);
