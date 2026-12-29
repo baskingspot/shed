@@ -29,12 +29,12 @@
 //! deduplicate. The mountpoint itself stays an empty directory on the host.
 //!
 //! The shared and tool layers are seeded once from the machine's legacy Zig
-//! global cache with reflink (`FICLONE`), falling back to a plain copy. Every
-//! `h/` file opened writable is copied up into the private upper layer, so
-//! manifest locks never cross invocations. On exit, new or changed `h/`
-//! manifests, new `o/` and `b/` directory entries, and new `p/` files are
-//! copied to a fresh temp path and atomically renamed into the shared layers.
-//! `z/` is never promoted.
+//! global cache with reflink (`FICLONE`) only. If cloning is unavailable they
+//! start with a valid empty layout instead of copying bytes. Every `h/` file
+//! opened writable is copied up into the private upper layer, so manifest locks
+//! never cross invocations. On exit, new or changed `h/` manifests, new `o/`
+//! and `b/` directory entries, and new `p/` files are copied to a fresh temp
+//! path and atomically renamed into the shared layers. `z/` is never promoted.
 
 const std = @import("std");
 const ascii = std.ascii;
@@ -55,6 +55,33 @@ const reflink_ioctl: u32 = 0x40049409;
 /// A run directory older than this is removed by `shed gc`.
 pub const stale_run_ns: i64 = 24 * 60 * 60 * 1_000_000_000;
 const seed_marker_name = ".seeded";
+
+const CloneResult = enum { cloned, unsupported };
+const CloneError = error{ NoSpaceLeft, DiskQuota, InputOutput, CloneFailed };
+const CloneFn = *const fn (?*anyopaque, Io, Io.File, Io.File) CloneError!CloneResult;
+
+fn kernelClone(
+    _: ?*anyopaque,
+    io: Io,
+    src: Io.File,
+    dest: Io.File,
+) CloneError!CloneResult {
+    _ = io;
+    if (builtin.os.tag != .linux) return .unsupported;
+    const rc = linux.ioctl(dest.handle, reflink_ioctl, @intCast(src.handle));
+    return cloneResultForErrno(linux.errno(rc));
+}
+
+fn cloneResultForErrno(err: linux.E) CloneError!CloneResult {
+    return switch (err) {
+        .SUCCESS => .cloned,
+        .OPNOTSUPP, .XDEV, .NOSYS, .NOTTY, .INVAL => .unsupported,
+        .NOSPC => error.NoSpaceLeft,
+        .DQUOT => error.DiskQuota,
+        .IO => error.InputOutput,
+        else => error.CloneFailed,
+    };
+}
 
 pub const Paths = struct {
     root: []const u8,
@@ -234,14 +261,28 @@ pub fn begin(
 }
 
 /// Create the store layout and seed `shared/{o,p}` and `tools/<id>/{h,z}` once
-/// from the legacy global cache. Concurrent first invocations serialize on a
-/// seed lock; later invocations take no lock.
+/// from the legacy global cache with reflink only. If reflink is unsupported,
+/// the layout starts empty. Real IO failures propagate. Concurrent first
+/// invocations serialize on a seed lock; later invocations take no lock.
 pub fn ensureLayout(
     alloc: Allocator,
     io: Io,
     store: *Store,
     legacy: []const u8,
     tool_id: []const u8,
+) !void {
+    return ensureLayoutWith(alloc, io, store, legacy, tool_id, .{
+        .require_reflink = true,
+    });
+}
+
+fn ensureLayoutWith(
+    alloc: Allocator,
+    io: Io,
+    store: *Store,
+    legacy: []const u8,
+    tool_id: []const u8,
+    options: CopyOptions,
 ) !void {
     const p = try paths(alloc, store);
     const cwd = Io.Dir.cwd();
@@ -268,38 +309,74 @@ pub fn ensureLayout(
     }
 
     if (!tree.exists(io, shared_marker)) {
-        try seedShared(alloc, io, legacy, p);
+        try seedShared(alloc, io, legacy, p, options);
         try writeMarker(io, shared_marker);
     }
     if (!tree.exists(io, tool_marker)) {
-        try seedTool(alloc, io, legacy, p.tools, tool_dir, tool_marker);
+        try seedTool(alloc, io, legacy, p.tools, tool_dir, tool_marker, options);
     }
 }
 
-fn seedShared(alloc: Allocator, io: Io, legacy: []const u8, p: Paths) !void {
+fn seedShared(
+    alloc: Allocator,
+    io: Io,
+    legacy: []const u8,
+    p: Paths,
+    options: CopyOptions,
+) !void {
     const cwd = Io.Dir.cwd();
     try cwd.createDirPath(io, p.shared);
-    inline for (.{ "o", "p" }) |name| {
-        const dest = try Io.Dir.path.join(alloc, &.{ p.shared, name });
-        if (!tree.exists(io, dest)) {
-            var random: [8]u8 = undefined;
-            io.random(&random);
-            const suffix = std.fmt.bytesToHex(random, .lower);
-            const tmp_name = try alloc.print(".{s}.tmp-{s}", .{ name, suffix });
-            const tmp = try Io.Dir.path.join(alloc, &.{ p.shared, tmp_name });
-            try cwd.createDirPath(io, tmp);
-            errdefer cwd.deleteTree(io, tmp) catch {};
-            const src = try Io.Dir.path.join(alloc, &.{ legacy, name });
-            if (tree.exists(io, src)) {
-                try copyTreeReflink(alloc, io, src, tmp, .{ .skip_hidden = true });
-            }
-            cwd.renamePreserve(tmp, cwd, dest, io) catch |err| switch (err) {
-                error.PathAlreadyExists => cwd.deleteTree(io, tmp) catch |delete_err| {
-                    log.debug("seed temp dir was not removed: {t}", .{delete_err});
-                },
-                else => return err,
+    const names = [_][]const u8{ "o", "p" };
+    const dests = [_][]const u8{ p.shared_o, p.shared_p };
+    var temps: [2]?[]const u8 = .{ null, null };
+    errdefer {
+        for (temps) |maybe_tmp| {
+            if (maybe_tmp) |tmp| cwd.deleteTree(io, tmp) catch |err| {
+                log.debug("seed temp dir was not removed: {t}", .{err});
             };
         }
+    }
+
+    var cold = false;
+    for (names, 0..) |name, i| {
+        if (tree.exists(io, dests[i])) continue;
+        var random: [8]u8 = undefined;
+        io.random(&random);
+        const suffix = std.fmt.bytesToHex(random, .lower);
+        const tmp_name = try alloc.print(".{s}.tmp-{s}", .{ name, suffix });
+        const tmp = try Io.Dir.path.join(alloc, &.{ p.shared, tmp_name });
+        try cwd.createDirPath(io, tmp);
+        temps[i] = tmp;
+        if (cold) continue;
+        const src = try Io.Dir.path.join(alloc, &.{ legacy, name });
+        if (!tree.exists(io, src)) continue;
+        var tree_options = options;
+        tree_options.skip_hidden = true;
+        copyTreeReflink(alloc, io, src, tmp, tree_options) catch |err| switch (err) {
+            error.ReflinkUnsupported => cold = true,
+            else => return err,
+        };
+    }
+
+    if (cold) {
+        for (temps) |maybe_tmp| {
+            const tmp = maybe_tmp orelse continue;
+            cwd.deleteTree(io, tmp) catch |err| {
+                log.debug("seed temp dir was not removed: {t}", .{err});
+            };
+            try cwd.createDirPath(io, tmp);
+        }
+    }
+
+    for (temps, 0..) |maybe_tmp, i| {
+        const tmp = maybe_tmp orelse continue;
+        cwd.renamePreserve(tmp, cwd, dests[i], io) catch |err| switch (err) {
+            error.PathAlreadyExists => cwd.deleteTree(io, tmp) catch |delete_err| {
+                log.debug("seed temp dir was not removed: {t}", .{delete_err});
+            },
+            else => return err,
+        };
+        temps[i] = null;
     }
     try cwd.createDirPath(io, p.shared_o);
     try cwd.createDirPath(io, p.shared_p);
@@ -312,6 +389,7 @@ fn seedTool(
     tools_dir: []const u8,
     tool_dir: []const u8,
     marker: []const u8,
+    options: CopyOptions,
 ) !void {
     const cwd = Io.Dir.cwd();
     var random: [8]u8 = undefined;
@@ -320,7 +398,9 @@ fn seedTool(
     const tmp_name = try alloc.print(".tmp-{s}", .{suffix});
     const tmp = try Io.Dir.path.join(alloc, &.{ tools_dir, tmp_name });
     try cwd.createDirPath(io, tmp);
-    errdefer cwd.deleteTree(io, tmp) catch {};
+    errdefer cwd.deleteTree(io, tmp) catch |err| {
+        log.debug("seed temp dir was not removed: {t}", .{err});
+    };
 
     const tmp_h = try Io.Dir.path.join(alloc, &.{ tmp, "h" });
     const tmp_z = try Io.Dir.path.join(alloc, &.{ tmp, "z" });
@@ -331,16 +411,34 @@ fn seedTool(
 
     // Seed manifests and ZIR. Builtins are not seeded: their content differs
     // between tool variants, and promoting a changed builtin replaces it.
+    var cold = false;
+    var h_options = options;
+    h_options.skip_timestamp = true;
+    h_options.skip_hidden = true;
     const legacy_h = try Io.Dir.path.join(alloc, &.{ legacy, "h" });
     if (tree.exists(io, legacy_h)) {
-        try copyTreeReflink(alloc, io, legacy_h, tmp_h, .{
-            .skip_timestamp = true,
-            .skip_hidden = true,
-        });
+        copyTreeReflink(alloc, io, legacy_h, tmp_h, h_options) catch |err| switch (err) {
+            error.ReflinkUnsupported => cold = true,
+            else => return err,
+        };
     }
+    var z_options = options;
+    z_options.skip_hidden = true;
     const legacy_z = try Io.Dir.path.join(alloc, &.{ legacy, "z" });
-    if (tree.exists(io, legacy_z)) {
-        try copyTreeReflink(alloc, io, legacy_z, tmp_z, .{ .skip_hidden = true });
+    if (!cold and tree.exists(io, legacy_z)) {
+        copyTreeReflink(alloc, io, legacy_z, tmp_z, z_options) catch |err| switch (err) {
+            error.ReflinkUnsupported => cold = true,
+            else => return err,
+        };
+    }
+    if (cold) {
+        cwd.deleteTree(io, tmp) catch |err| {
+            log.debug("seed temp dir was not removed: {t}", .{err});
+        };
+        try cwd.createDirPath(io, tmp);
+        try cwd.createDirPath(io, tmp_h);
+        try cwd.createDirPath(io, tmp_z);
+        try cwd.createDirPath(io, tmp_b);
     }
     const tmp_marker = try Io.Dir.path.join(alloc, &.{ tmp, seed_marker_name });
     try writeMarker(io, tmp_marker);
@@ -369,7 +467,10 @@ fn writeMarker(io: Io, path: []const u8) !void {
 }
 
 const CopyOptions = struct {
-    reflink: bool = true,
+    /// Seed copies fail with ReflinkUnsupported instead of copying bytes.
+    require_reflink: bool = false,
+    clone: CloneFn = kernelClone,
+    clone_ctx: ?*anyopaque = null,
     skip_timestamp: bool = false,
     skip_hidden: bool = false,
 };
@@ -402,12 +503,12 @@ fn copyTreeReflink(
                 const parent = Io.Dir.path.dirname(dest) orelse dest_root;
                 try cwd.createDirPath(io, parent);
                 const stat = entry.dir.statFile(io, entry.basename, .{}) catch continue;
-                copyFileReflink(
+                copyFile(
                     io,
                     src,
                     dest,
                     permissionBits(stat.permissions),
-                    options.reflink,
+                    options,
                 ) catch |err| switch (err) {
                     // The legacy cache is live while it is seeded; an entry
                     // replaced mid-walk is a miss later, not a failed seed.
@@ -434,12 +535,12 @@ fn permissionBits(permissions: Io.File.Permissions) Io.File.Permissions {
     return .fromMode(permissions.toMode() & 0o7777);
 }
 
-fn copyFileReflink(
+fn copyFile(
     io: Io,
     src_path: []const u8,
     dest_path: []const u8,
     permissions: Io.File.Permissions,
-    use_reflink: bool,
+    options: CopyOptions,
 ) !void {
     const cwd = Io.Dir.cwd();
     const src = try cwd.openFile(io, src_path, .{ .mode = .read_only });
@@ -449,17 +550,26 @@ fn copyFileReflink(
         .truncate = true,
         .permissions = permissions,
     });
-    errdefer cwd.deleteFile(io, dest_path) catch {};
+    errdefer cwd.deleteFile(io, dest_path) catch |delete_err| {
+        log.debug("copy destination was not removed: {t}", .{delete_err});
+    };
     defer dest.close(io);
 
-    if (use_reflink and builtin.os.tag == .linux) {
-        const rc = linux.ioctl(dest.handle, reflink_ioctl, @intCast(src.handle));
-        if (linux.errno(rc) == .SUCCESS) {
+    switch (try options.clone(options.clone_ctx, io, src, dest)) {
+        .cloned => {
             try dest.setPermissions(io, permissions);
             return;
-        }
+        },
+        .unsupported => {
+            if (options.require_reflink) return error.ReflinkUnsupported;
+        },
     }
 
+    try copyBytes(io, src, dest);
+    try dest.setPermissions(io, permissions);
+}
+
+fn copyBytes(io: Io, src: Io.File, dest: Io.File) !void {
     var in_buf: [4096]u8 = undefined;
     var reader = src.reader(io, &in_buf);
     var chunk: [64 * 1024]u8 = undefined;
@@ -470,7 +580,6 @@ fn copyFileReflink(
         if (n == 0) break;
         try dest.writeStreamingAll(io, chunk[0..n]);
     }
-    try dest.setPermissions(io, permissions);
 }
 
 fn mountOverlay(
@@ -595,7 +704,7 @@ fn promoteManifests(
         const suffix = std.fmt.bytesToHex(random, .lower);
         const tmp_name = try alloc.print(".tmp-{s}-{s}", .{ suffix, entry.name });
         const tmp = try Io.Dir.path.join(alloc, &.{ target_h, tmp_name });
-        copyFileReflink(io, src, tmp, permissionBits(stat.permissions), true) catch |err| {
+        copyFile(io, src, tmp, permissionBits(stat.permissions), .{}) catch |err| {
             log.debug("manifest promote copy failed: {t}", .{err});
             continue;
         };
@@ -686,7 +795,7 @@ fn promoteFile(
 ) void {
     const cwd = Io.Dir.cwd();
     const stat = dir.statFile(io, name, .{}) catch return;
-    copyFileReflink(io, src, tmp, permissionBits(stat.permissions), true) catch |err| {
+    copyFile(io, src, tmp, permissionBits(stat.permissions), .{}) catch |err| {
         log.debug("global file promote copy failed: {t}", .{err});
         return;
     };
@@ -774,6 +883,221 @@ fn writeRel(alloc: Allocator, io: Io, base: []const u8, rel: []const u8, data: [
     try Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = data });
 }
 
+const SeedFixture = struct {
+    tmp: testing.TmpDir,
+    store: Store,
+    legacy: []const u8,
+    tool_id: []const u8,
+    p: Paths,
+
+    fn init(alloc: Allocator, io: Io) !SeedFixture {
+        var tmp = testing.tmpDir(.{});
+        errdefer tmp.cleanup();
+        const root = try tmp.dir.realPathFileAlloc(io, ".", alloc);
+        const legacy = try Io.Dir.path.join(alloc, &.{ root, "legacy" });
+        const store_root = try Io.Dir.path.join(alloc, &.{ root, "shed" });
+        try populateLegacy(alloc, io, legacy);
+        var store: Store = .init(alloc, io, store_root);
+        try store.ensure();
+        const tool_id = try Store.keyFor(alloc, "/zig/bin/zig");
+        return .{
+            .tmp = tmp,
+            .store = store,
+            .legacy = legacy,
+            .tool_id = tool_id,
+            .p = try paths(alloc, &store),
+        };
+    }
+
+    fn deinit(self: *SeedFixture) void {
+        self.tmp.cleanup();
+        self.* = undefined;
+    }
+};
+
+fn testRejectClone(_: ?*anyopaque, _: Io, _: Io.File, _: Io.File) CloneError!CloneResult {
+    return .unsupported;
+}
+
+fn testCopyClone(_: ?*anyopaque, io: Io, src: Io.File, dest: Io.File) CloneError!CloneResult {
+    copyBytes(io, src, dest) catch return error.InputOutput;
+    return .cloned;
+}
+
+fn testInputOutputClone(_: ?*anyopaque, _: Io, _: Io.File, _: Io.File) CloneError!CloneResult {
+    return error.InputOutput;
+}
+
+fn testSeedPolicy() CopyOptions {
+    return .{ .require_reflink = true, .clone = testCopyClone };
+}
+
+fn ensureLayoutTest(
+    alloc: Allocator,
+    io: Io,
+    store: *Store,
+    legacy: []const u8,
+    tool_id: []const u8,
+) !void {
+    return ensureLayoutWith(alloc, io, store, legacy, tool_id, testSeedPolicy());
+}
+
+const PartialClone = struct {
+    remaining: usize,
+    calls: usize = 0,
+
+    fn clone(
+        ctx: ?*anyopaque,
+        io: Io,
+        src: Io.File,
+        dest: Io.File,
+    ) CloneError!CloneResult {
+        const self: *PartialClone = @ptrCast(@alignCast(ctx orelse return .unsupported));
+        self.calls += 1;
+        if (self.remaining == 0) return .unsupported;
+        self.remaining -= 1;
+        copyBytes(io, src, dest) catch return error.InputOutput;
+        return .cloned;
+    }
+};
+
+fn hasTempEntry(io: Io, dir_path: []const u8) !bool {
+    var dir = Io.Dir.cwd().openDir(io, dir_path, .{ .iterate = true }) catch |err| switch (err) {
+        error.FileNotFound => return false,
+        else => return err,
+    };
+    defer dir.close(io);
+    var it = dir.iterate();
+    while (try it.next(io)) |entry| {
+        if (std.mem.find(u8, entry.name, ".tmp-") != null) return true;
+    }
+    return false;
+}
+
+test "seed starts cold when reflink is unsupported and does not reseed" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const alloc = arena_state.allocator();
+    const io = testing.io;
+    var fx: SeedFixture = try .init(alloc, io);
+    defer fx.deinit();
+    const tool_dir = try Io.Dir.path.join(alloc, &.{ fx.p.tools, fx.tool_id });
+
+    const cold: CopyOptions = .{ .require_reflink = true, .clone = testRejectClone };
+    try ensureLayoutWith(alloc, io, &fx.store, fx.legacy, fx.tool_id, cold);
+    try testing.expect(try pathExists(alloc, io, fx.p.shared, seed_marker_name));
+    try testing.expect(try pathExists(alloc, io, tool_dir, seed_marker_name));
+    try testing.expect(tree.exists(io, fx.p.shared_o));
+    try testing.expect(tree.exists(io, fx.p.shared_p));
+    try testing.expect(!try pathExists(alloc, io, fx.p.shared_o, "digest123/file"));
+    try testing.expect(!try pathExists(alloc, io, fx.p.shared_p, "pkg.tar.gz"));
+    try testing.expect(!try pathExists(alloc, io, tool_dir, "h/abcdef0123456789"));
+    try testing.expect(!try pathExists(alloc, io, tool_dir, "z/zirfile"));
+    try testing.expect(tree.exists(io, try Io.Dir.path.join(alloc, &.{ tool_dir, "b" })));
+    try testing.expect(!try hasTempEntry(io, fx.p.shared));
+    try testing.expect(!try hasTempEntry(io, fx.p.tools));
+
+    // Markers short-circuit a second invocation even if cloning works now.
+    try ensureLayoutWith(alloc, io, &fx.store, fx.legacy, fx.tool_id, testSeedPolicy());
+    try testing.expect(!try pathExists(alloc, io, fx.p.shared_o, "digest123/file"));
+    try testing.expect(!try pathExists(alloc, io, tool_dir, "h/abcdef0123456789"));
+}
+
+test "seed uses reflink clones and leaves no temp dirs" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const alloc = arena_state.allocator();
+    const io = testing.io;
+    var fx: SeedFixture = try .init(alloc, io);
+    defer fx.deinit();
+    const tool_dir = try Io.Dir.path.join(alloc, &.{ fx.p.tools, fx.tool_id });
+    try ensureLayoutTest(alloc, io, &fx.store, fx.legacy, fx.tool_id);
+    try testing.expectEqualStrings(
+        "output-bytes",
+        try readRel(alloc, io, fx.p.shared_o, "digest123/file"),
+    );
+    try testing.expectEqualStrings(
+        "tarball-bytes",
+        try readRel(alloc, io, fx.p.shared_p, "pkg.tar.gz"),
+    );
+    try testing.expectEqualStrings(
+        "manifest-bytes",
+        try readRel(alloc, io, tool_dir, "h/abcdef0123456789"),
+    );
+    try testing.expectEqualStrings("zir-bytes", try readRel(alloc, io, tool_dir, "z/zirfile"));
+    try testing.expect(!try pathExists(alloc, io, tool_dir, "b/builtin/file"));
+    try testing.expect(!try hasTempEntry(io, fx.p.shared));
+    try testing.expect(!try hasTempEntry(io, fx.p.tools));
+}
+
+test "seed cleans a partial clone and starts cold" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const alloc = arena_state.allocator();
+    const io = testing.io;
+    var fx: SeedFixture = try .init(alloc, io);
+    defer fx.deinit();
+    const tool_dir = try Io.Dir.path.join(alloc, &.{ fx.p.tools, fx.tool_id });
+
+    var partial: PartialClone = .{ .remaining = 1 };
+    const policy: CopyOptions = .{
+        .require_reflink = true,
+        .clone = PartialClone.clone,
+        .clone_ctx = @ptrCast(&partial),
+    };
+    try ensureLayoutWith(alloc, io, &fx.store, fx.legacy, fx.tool_id, policy);
+    try testing.expect(partial.calls >= 2);
+    try testing.expect(!try pathExists(alloc, io, fx.p.shared_o, "digest123/file"));
+    try testing.expect(!try pathExists(alloc, io, fx.p.shared_p, "pkg.tar.gz"));
+    try testing.expect(!try pathExists(alloc, io, tool_dir, "h/abcdef0123456789"));
+    try testing.expect(!try pathExists(alloc, io, tool_dir, "z/zirfile"));
+    try testing.expect(tree.exists(io, fx.p.shared_o));
+    try testing.expect(tree.exists(io, fx.p.shared_p));
+    try testing.expect(tree.exists(io, try Io.Dir.path.join(alloc, &.{ tool_dir, "h" })));
+    try testing.expect(!try hasTempEntry(io, fx.p.shared));
+    try testing.expect(!try hasTempEntry(io, fx.p.tools));
+}
+
+test "seed propagates real clone IO failures without marking layout" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const alloc = arena_state.allocator();
+    const io = testing.io;
+    var fx: SeedFixture = try .init(alloc, io);
+    defer fx.deinit();
+    const tool_dir = try Io.Dir.path.join(alloc, &.{ fx.p.tools, fx.tool_id });
+
+    const fail: CopyOptions = .{
+        .require_reflink = true,
+        .clone = testInputOutputClone,
+    };
+    try testing.expectError(
+        error.InputOutput,
+        ensureLayoutWith(alloc, io, &fx.store, fx.legacy, fx.tool_id, fail),
+    );
+    try testing.expect(!try pathExists(alloc, io, fx.p.shared, seed_marker_name));
+    try testing.expect(!try pathExists(alloc, io, tool_dir, seed_marker_name));
+    try testing.expect(!try pathExists(alloc, io, fx.p.shared_o, "digest123/file"));
+    try testing.expect(!try pathExists(alloc, io, tool_dir, "h/abcdef0123456789"));
+    try testing.expect(!try hasTempEntry(io, fx.p.shared));
+    try testing.expect(!try hasTempEntry(io, fx.p.tools));
+
+    try ensureLayoutTest(alloc, io, &fx.store, fx.legacy, fx.tool_id);
+    try testing.expect(try pathExists(alloc, io, fx.p.shared_o, "digest123/file"));
+    try testing.expect(try pathExists(alloc, io, tool_dir, "h/abcdef0123456789"));
+}
+
+test "clone errno separates unsupported from real IO failures" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    try testing.expectEqual(CloneResult.unsupported, try cloneResultForErrno(.OPNOTSUPP));
+    try testing.expectEqual(CloneResult.unsupported, try cloneResultForErrno(.XDEV));
+    try testing.expectEqual(CloneResult.unsupported, try cloneResultForErrno(.NOSYS));
+    try testing.expectError(error.NoSpaceLeft, cloneResultForErrno(.NOSPC));
+    try testing.expectError(error.DiskQuota, cloneResultForErrno(.DQUOT));
+    try testing.expectError(error.InputOutput, cloneResultForErrno(.IO));
+    try testing.expectError(error.CloneFailed, cloneResultForErrno(.PERM));
+}
+
 fn populateLegacy(alloc: Allocator, io: Io, root: []const u8) !void {
     const cwd = Io.Dir.cwd();
     const files = [_]struct { []const u8, []const u8 }{
@@ -807,7 +1131,7 @@ test "layout seeds shared and tool layers and skips builtins" {
     try store.ensure();
 
     const tool_id = try Store.keyFor(alloc, "/zig/bin/zig");
-    try ensureLayout(alloc, io, &store, legacy, tool_id);
+    try ensureLayoutTest(alloc, io, &store, legacy, tool_id);
 
     const p = try paths(alloc, &store);
     try testing.expect(try pathExists(alloc, io, p.shared_o, "digest123/file"));
@@ -815,7 +1139,7 @@ test "layout seeds shared and tool layers and skips builtins" {
     const tool_dir = try Io.Dir.path.join(alloc, &.{ p.tools, tool_id });
     try testing.expect(try pathExists(alloc, io, tool_dir, "h/abcdef0123456789"));
     try testing.expect(try pathExists(alloc, io, tool_dir, "z/zirfile"));
-    try testing.expect(try pathExists(alloc, io, tool_dir, "b"));
+    try testing.expect(tree.exists(io, try Io.Dir.path.join(alloc, &.{ tool_dir, "b" })));
     try testing.expect(!try pathExists(alloc, io, tool_dir, "b/builtin/file"));
 
     const shared_marker = try Io.Dir.path.join(alloc, &.{ p.shared, seed_marker_name });
@@ -823,7 +1147,7 @@ test "layout seeds shared and tool layers and skips builtins" {
     try testing.expect(try pathExists(alloc, io, tool_dir, seed_marker_name));
 
     // A second call is a no-op and leaves the seeded contents intact.
-    try ensureLayout(alloc, io, &store, legacy, tool_id);
+    try ensureLayoutTest(alloc, io, &store, legacy, tool_id);
     const out = try Io.Dir.cwd().readFileAlloc(
         io,
         try Io.Dir.path.join(alloc, &.{ p.shared_o, "digest123", "file" }),
@@ -849,7 +1173,7 @@ test "copy fallback copies bytes and permissions" {
         .data = "fallback-bytes",
         .flags = .{ .permissions = .fromMode(0o751) },
     });
-    try copyFileReflink(io, src, dst, .fromMode(0o751), false);
+    try copyFile(io, src, dst, .fromMode(0o751), .{ .clone = testRejectClone });
     const data = try Io.Dir.cwd().readFileAlloc(io, dst, alloc, .limited(1024));
     try testing.expectEqualStrings("fallback-bytes", data);
     const stat = try Io.Dir.cwd().statFile(io, dst, .{});
@@ -872,7 +1196,7 @@ test "promotion copies new entries, replaces manifests, skips existing and z" {
     try store.ensure();
 
     const tool_id = try Store.keyFor(alloc, "/zig/bin/zig");
-    try ensureLayout(alloc, io, &store, legacy, tool_id);
+    try ensureLayoutTest(alloc, io, &store, legacy, tool_id);
     const p = try paths(alloc, &store);
     const tool_dir = try Io.Dir.path.join(alloc, &.{ p.tools, tool_id });
     const tool_h = try Io.Dir.path.join(alloc, &.{ tool_dir, "h" });
@@ -949,7 +1273,7 @@ test "a failed exit promotes nothing" {
     var store: Store = .init(alloc, io, store_root);
     try store.ensure();
     const tool_id = try Store.keyFor(alloc, "/zig/bin/zig");
-    try ensureLayout(alloc, io, &store, legacy, tool_id);
+    try ensureLayoutTest(alloc, io, &store, legacy, tool_id);
     const p = try paths(alloc, &store);
 
     const upper = try Io.Dir.path.join(alloc, &.{ root, "upper" });
@@ -993,7 +1317,7 @@ test "concurrent promotion of one digest keeps one complete copy" {
     var store: Store = .init(alloc, io, store_root);
     try store.ensure();
     const tool_id = try Store.keyFor(alloc, "/zig/bin/zig");
-    try ensureLayout(alloc, io, &store, legacy, tool_id);
+    try ensureLayoutTest(alloc, io, &store, legacy, tool_id);
     const p = try paths(alloc, &store);
 
     const upper_a = try Io.Dir.path.join(alloc, &.{ root, "upper-a" });
