@@ -7,7 +7,7 @@ All notable changes to shed are recorded here. The format follows
 
 ### Added
 
-- `shed zig` mounts a private overlay view of Zig's global cache under `$SHED_CACHE_DIR/global/v1` on Linux, so concurrent builds share compiled global-cache outputs without waiting on manifest locks. `SHED_GLOBAL_CACHE=off` disables it.
+- `shed zig` mounts a private overlay view of Zig's global cache under `$SHED_CACHE_DIR/global/v1` on Linux, so concurrent builds share compiled global-cache outputs without waiting on manifest locks. `SHED_GLOBAL_CACHE=off` disables it. `shed zig env` reports the view path without taking a checkout lease.
 - `shed zig <args>` runs Zig, including `zig init`, with one local cache per checkout under `$SHED_CACHE_DIR`, holding a shared lease for the build.
 - `shed setup` links `$SHED_CACHE_DIR/bin/zig` to shed so plain `zig` invocations run through the wrapper.
 - A new checkout seeds its cache from a sibling worktree of the same git repository, copying manifests and hardlinking `o/` outputs.

@@ -64,6 +64,9 @@ pub fn run(req: Request) !u8 {
     if (shouldPassThrough(req.env, req.args)) {
         return spawnZig(alloc, io, zig, req.args, req.cwd, req.env, req.out);
     }
+    if (req.args.len > 0 and std.mem.eql(u8, req.args[0], "env")) {
+        return runEnv(req, zig);
+    }
 
     const root = try checkoutRoot(alloc, io, req.cwd, req.args);
     const key = try Store.keyFor(alloc, root);
@@ -147,6 +150,37 @@ pub fn run(req: Request) !u8 {
     return code;
 }
 
+/// `zig env` reports the cache directories the wrapper uses. Run it through
+/// the global overlay view without taking a checkout lease or creating a local
+/// cache, so the reported global cache path matches a build.
+fn runEnv(req: Request, zig: []const u8) !u8 {
+    const alloc = req.alloc;
+    const io = req.io;
+    var child_env = try req.env.clone(alloc);
+    var global_run: ?global.Run = null;
+    if (req.global_overlay) {
+        if (global.overlayLegacyRoot(alloc, req.env, req.cwd)) |legacy| {
+            const raw_store_root = req.store_root orelse try Store.defaultRoot(alloc, req.env);
+            const store_root = try makeAbsolute(alloc, req.cwd, raw_store_root);
+            var store: Store = .init(alloc, io, store_root);
+            if (global.begin(alloc, io, &store, legacy, zig)) |started| {
+                global_run = started;
+                try child_env.put("ZIG_GLOBAL_CACHE_DIR", started.view_dir);
+            } else |err| {
+                log.debug("global cache overlay unavailable for env: {t}", .{err});
+            }
+        }
+    }
+    defer if (global_run) |*active| active.finish(1);
+    try child_env.put("SHED_ACTIVE", "1");
+    const code = try spawnZig(alloc, io, zig, req.args, req.cwd, &child_env, req.out);
+    if (global_run) |*active| {
+        active.finish(code);
+        global_run = null;
+    }
+    return code;
+}
+
 fn shouldPassThrough(env: *const EnvironMap, args: []const []const u8) bool {
     if (env.get("SHED_DISABLE")) |value| {
         if (std.mem.eql(u8, value, "1") or std.mem.eql(u8, value, "true")) return true;
@@ -171,7 +205,7 @@ fn shouldPassThrough(env: *const EnvironMap, args: []const []const u8) bool {
 
 fn isCachelessCommand(command: []const u8) bool {
     const cacheless = [_][]const u8{
-        "version", "env", "targets", "fmt", "ast-check", "fetch", "libc", "help", "reduce",
+        "version", "targets", "fmt", "ast-check", "fetch", "libc", "help", "reduce",
     };
     for (cacheless) |name| {
         if (std.mem.eql(u8, command, name)) return true;
@@ -667,6 +701,45 @@ test "wrap leaves an explicit global cache alone" {
     try testing.expectEqual(@as(u8, 0), code);
     try testing.expect(!tree.exists(io, try Io.Dir.path.join(alloc, &.{ store_root, "global" })));
     try testing.expectEqual(@as(usize, 0), out_writer.buffered().len);
+}
+
+test "wrap runs env without taking a checkout lease" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const alloc = arena_state.allocator();
+    const io = testing.io;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", alloc);
+    const project = try Io.Dir.path.join(alloc, &.{ root, "project" });
+    try writeBlankProject(alloc, io, project);
+    const fake_zig = try Io.Dir.path.join(alloc, &.{ root, "fake-zig" });
+    try writeFakeZig(io, fake_zig, 0);
+    const log_path = try Io.Dir.path.join(alloc, &.{ root, "zig.log" });
+    const store_root = try Io.Dir.path.join(alloc, &.{ root, "shed" });
+
+    var env = try testEnv(alloc);
+    try env.put("FAKE_ZIG_LOG", log_path);
+    var out_buf: [1024]u8 = undefined;
+    var out_writer: Io.Writer = .fixed(&out_buf);
+
+    const code = try run(.{
+        .io = io,
+        .alloc = alloc,
+        .env = &env,
+        .cwd = project,
+        .args = &.{"env"},
+        .zig_exe = fake_zig,
+        .store_root = store_root,
+        .out = &out_writer,
+    });
+    try testing.expectEqual(@as(u8, 0), code);
+    const zig_log = try readLog(alloc, io, log_path);
+    try testing.expect(std.mem.find(u8, zig_log, "local=/parent/cache\n") != null);
+    try testing.expect(std.mem.find(u8, zig_log, "args=env\n") != null);
+    try testing.expect(!tree.exists(io, store_root));
 }
 
 test "wrap returns the child exit code" {

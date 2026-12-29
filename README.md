@@ -28,7 +28,8 @@ changed manifests and new outputs are promoted to the shared layers when Zig
 exits 0; a failed or interrupted build discards its private layer. Seeding
 uses reflink, so the existing `~/.cache/zig` is not duplicated.
 `shed zig init` runs through the wrapper too because it touches the global
-cache.
+cache. `shed zig env` runs through the view without taking a checkout lease, so
+it reports the global cache path that builds use.
 
 A checkout with no manifests yet copies them, and its configuration blobs, from
 the most recently used sibling cache of the same git repository, and hardlinks
@@ -48,7 +49,10 @@ not prove equal bytes: the same `o/<digest>` in two checkouts can differ because
 debug information records the build path.
 
 `shed setup` links `$SHED_CACHE_DIR/bin/zig` to the shed executable and prints
-the `PATH` line. Invoked as `zig`, shed wraps every invocation.
+the `PATH` line. Invoked as `zig`, shed wraps every invocation. Baskingspot dev
+shells from `baskingspot/nix` put `$SHED_CACHE_DIR/bin` first on `PATH` when
+its `zig` shim exists, so plain `zig` in those shells runs through shed; hosts
+without shed are unchanged.
 
 ## Build it
 
