@@ -81,6 +81,11 @@ pub fn run(req: Request) !u8 {
 
     const cache_dir = try store.cacheDir(alloc, key);
     try Io.Dir.cwd().createDirPath(io, cache_dir);
+    // Zig creates configure output under local_cache/tmp/<rand> without
+    // creating the directory first. Seeding copies h/c/o and omits tmp, so
+    // every checkout cache needs it before Zig starts.
+    const cache_tmp = try Io.Dir.path.join(alloc, &.{ cache_dir, "tmp" });
+    try Io.Dir.cwd().createDirPath(io, cache_tmp);
 
     const incremental = argRequestsIncremental(req.args);
     const now_ns = wallNs(io);
@@ -575,6 +580,127 @@ test "wrap runs the real zig with a managed local cache and lease" {
     try testing.expectEqualStrings(project, rec.checkout);
     try testing.expect(rec.last_used_ns > 0);
     try testing.expect(tree.exists(io, cache));
+}
+
+test "wrap seeds a new checkout cache with tmp" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const alloc = arena_state.allocator();
+    const io = testing.io;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", alloc);
+    const project = try Io.Dir.path.join(alloc, &.{ root, "project" });
+    try writeBlankProject(alloc, io, project);
+    const sibling = try Io.Dir.path.join(alloc, &.{ root, "sibling" });
+    try Io.Dir.cwd().createDirPath(io, sibling);
+    const fake_zig = try Io.Dir.path.join(alloc, &.{ root, "fake-zig" });
+    try writeFakeZig(io, fake_zig, 0);
+    const log_path = try Io.Dir.path.join(alloc, &.{ root, "zig.log" });
+    const store_root = try Io.Dir.path.join(alloc, &.{ root, "shed" });
+
+    var store: Store = .init(alloc, io, store_root);
+    try store.ensure();
+    const sibling_key = try Store.keyFor(alloc, sibling);
+    var sibling_lease = try store.acquireSharedLease(sibling_key);
+    sibling_lease.release();
+    const sibling_cache = try store.cacheDir(alloc, sibling_key);
+    const sibling_h = try Io.Dir.path.join(alloc, &.{ sibling_cache, "h" });
+    try Io.Dir.cwd().createDirPath(io, sibling_h);
+    try Io.Dir.cwd().writeFile(io, .{
+        .sub_path = try Io.Dir.path.join(alloc, &.{ sibling_h, "manifest" }),
+        .data = "manifest-bytes",
+    });
+    try store.writeRecord(sibling_key, .{
+        .checkout = sibling,
+        .repo = "/work/repo/.git",
+        .created_ns = 1,
+        .last_used_ns = 100,
+    });
+
+    const project_key = try Store.keyFor(alloc, project);
+    try store.writeRecord(project_key, .{
+        .checkout = project,
+        .repo = "/work/repo/.git",
+        .created_ns = 1,
+        .last_used_ns = 1,
+    });
+
+    var env = try testEnv(alloc);
+    try env.put("FAKE_ZIG_LOG", log_path);
+    var out_buf: [1024]u8 = undefined;
+    var out_writer: Io.Writer = .fixed(&out_buf);
+
+    const code = try run(.{
+        .io = io,
+        .alloc = alloc,
+        .env = &env,
+        .cwd = project,
+        .args = &.{"build"},
+        .zig_exe = fake_zig,
+        .store_root = store_root,
+        .out = &out_writer,
+    });
+    try testing.expectEqual(@as(u8, 0), code);
+
+    const project_cache = try store.cacheDir(alloc, project_key);
+    const seeded_manifest = try Io.Dir.path.join(alloc, &.{ project_cache, "h", "manifest" });
+    try testing.expect(tree.exists(io, seeded_manifest));
+    const cache_tmp = try Io.Dir.path.join(alloc, &.{ project_cache, "tmp" });
+    try testing.expect(tree.exists(io, cache_tmp));
+}
+
+test "wrap repairs an existing cache that lacks tmp" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const alloc = arena_state.allocator();
+    const io = testing.io;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", alloc);
+    const project = try Io.Dir.path.join(alloc, &.{ root, "project" });
+    try writeBlankProject(alloc, io, project);
+    const fake_zig = try Io.Dir.path.join(alloc, &.{ root, "fake-zig" });
+    try writeFakeZig(io, fake_zig, 0);
+    const log_path = try Io.Dir.path.join(alloc, &.{ root, "zig.log" });
+    const store_root = try Io.Dir.path.join(alloc, &.{ root, "shed" });
+
+    var store: Store = .init(alloc, io, store_root);
+    try store.ensure();
+    const key = try Store.keyFor(alloc, project);
+    var lease = try store.acquireSharedLease(key);
+    lease.release();
+    const cache = try store.cacheDir(alloc, key);
+    const h = try Io.Dir.path.join(alloc, &.{ cache, "h" });
+    try Io.Dir.cwd().createDirPath(io, h);
+    try Io.Dir.cwd().writeFile(io, .{
+        .sub_path = try Io.Dir.path.join(alloc, &.{ h, "manifest" }),
+        .data = "manifest-bytes",
+    });
+    try testing.expect(!tree.exists(io, try Io.Dir.path.join(alloc, &.{ cache, "tmp" })));
+
+    var env = try testEnv(alloc);
+    try env.put("FAKE_ZIG_LOG", log_path);
+    var out_buf: [1024]u8 = undefined;
+    var out_writer: Io.Writer = .fixed(&out_buf);
+
+    const code = try run(.{
+        .io = io,
+        .alloc = alloc,
+        .env = &env,
+        .cwd = project,
+        .args = &.{"build"},
+        .zig_exe = fake_zig,
+        .store_root = store_root,
+        .out = &out_writer,
+    });
+    try testing.expectEqual(@as(u8, 0), code);
+    const cache_tmp = try Io.Dir.path.join(alloc, &.{ cache, "tmp" });
+    try testing.expect(tree.exists(io, cache_tmp));
 }
 
 test "wrap passes through when --cache-dir is given" {
