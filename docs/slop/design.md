@@ -87,7 +87,66 @@ With a throwaway git repository and a private global cache:
 When the shared global cache was contended by other running builds, a cold
 build-runner compile in one process held the global `h/` manifest and blocked
 another checkout for minutes. That is the global cache's shared entry, not a
-local cache lock; shed leaves the global cache shared and does not collect it.
+local cache lock; the overlay below keeps that sharing without the lock wait.
+
+## The global cache overlay
+
+Measured on the host on 2026-12-28 (Zig 0.17.1, aarch64-linux, btrfs):
+
+- Every `zig build` compiles/checks the build runner with
+  `.local_cache_strat = .global` (`src/main.zig:352-360`, `5083`), so its
+  whole-cache manifest lives in `$ZIG_GLOBAL_CACHE_DIR/h` (`src/Compilation.zig:1973`).
+  Executables build `compiler_rt` as a `.lib` subcompilation with
+  `dirs.withoutLocalCache()` (`src/Compilation.zig:1785-1837`, `7437`;
+  `lib/std/zig.zig:1504-1513`), which puts its manifest in the global cache
+  too. `Manifest.check` holds an exclusive flock on a miss and a shared flock
+  on a hit (`lib/std/Build/Cache.zig:918-938`, `1011-1014`, `1975-2035`).
+- Live contention: `/Users/matt/.cache/zig/h/2560c4f6c27523dc37e52c9b45873bb3`
+  holds `compiler/Maker.zig` (strings). `zig init` blocked in
+  `locks_lock_inode_wait` for 5m35s while another build compiled the maker.
+  Two concurrent `zig build test` runs in http and stdx worktrees (separate
+  local caches, default shared global cache) each waited 48.09s in
+  `flock(... LOCK_SH)` on that manifest, then blocked again in `LOCK_EX` until
+  a 90s timeout. The host had four distinct Zig 0.17.1 store paths in use
+  (08q2a8, 5hhlg5, np41sq, x1rys) whose lib/std content differs while the
+  manifest name is the same paths+flags hash, so variants recompiled the maker
+  under the same exclusive lock forever. `~/.cache/zig` was 73 GiB (71 GiB in
+  `o/`, 6067 `h/` manifests).
+- Controlled cold `compiler_rt` test (two checkouts, separate local caches,
+  shared global cache): one build held `LOCK_EX` on `h/ef367bdd...` for 4.68s;
+  the second's `LOCK_SH` waited 4.672s. With isolated global caches both
+  compiled concurrently and each stored its own 4.0 MiB `o/2d87...`. The
+  outputs had different sha256 hashes because the global-cache path is
+  embedded in debug info, so content hardlinks would not dedupe them.
+- Overlay layout: `global/v1/shared/{o,p}` and `global/v1/tools/<id>/{h,z,b}`
+  are seeded once from the legacy global cache with `FICLONE` (fallback
+  copy). A 59 MiB, 740-file seed took 0.06s. `tools/<id>` is keyed by BLAKE3
+  of the realpath of the zig executable. `h` and `z` are seeded; `b` starts
+  empty because builtin content differs across toolchains.
+- Each invocation creates `runs/<random>/{upper,work}` and mounts an overlay
+  at the fixed `global/v1/view` inside a private user and mount namespace
+  using `std.os.linux.unshare`/`mount` syscalls (`CLONE_NEWUSER`, uid/gid
+  maps, `CLONE_NEWNS`, `MS_REC|MS_PRIVATE`, mount option `userxattr`). The
+  child gets `ZIG_GLOBAL_CACHE_DIR` set to that one fixed path for every
+  build, so compiled artifacts embed the same path and outputs deduplicate.
+  An explicit `ZIG_GLOBAL_CACHE_DIR` outside `~/.cache/zig` and
+  `SHED_GLOBAL_CACHE=off` both leave the global cache alone.
+- Every writable `h/` open copies up into the private upper layer, so
+  manifest flocks never cross invocations. Promotion after zig exits copies
+  new `o/<digest>` and `b/<hash>` directories to a fresh temp directory in the
+  shared/tools layer with reflink per file, then atomically renames with
+  `renamePreserve`; upper directories are not renamed directly because
+  overlayfs sets `user.overlay.opaque` on them. `h/` manifests are copied to
+  a temp file and renamed over the target when content differs (identical
+  copy-ups and `timestamp` are skipped). `p/` files are promoted only on exit
+  0. `z/` is never promoted. Cleanup chmods the mode-000 overlay
+  `work/work` directory before deleting the run; `shed gc` removes runs older
+  than one day.
+- Real concurrency check with the overlay: another process held an exclusive
+  flock on the lower shared `h/89d8...`. Two concurrent `shed zig build` runs
+  in two checkouts both finished in 8.57s without waiting on that lock, and
+  both reused the shared maker and `compiler_rt` outputs. `runs/` and `view/`
+  were empty on the host afterwards.
 
 ## Limits kept in view
 
@@ -100,5 +159,10 @@ local cache lock; shed leaves the global cache shared and does not collect it.
   local cache subtree needs `seed.zig` and `dedupe.zig` rechecked. `h/` is
   deliberately treated as opaque bytes: parsing it would pin the tool to one
   SipHash manifest encoding.
+- The global cache overlay needs Linux with unprivileged user namespaces and
+  overlayfs `userxattr`. Mount failure or a non-Linux host falls back to the
+  shared global cache. The overlay promotes whole `o/<digest>` directories;
+  a crash can leave a partial upper layer under `runs/`, which `shed gc`
+  removes after a day.
 - Whole-cache removal is coarse but safe. Trimming individual entries would
   need the manifest parser that this tool avoids.

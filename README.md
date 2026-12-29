@@ -19,6 +19,16 @@ This project is incubating. It is unstable, and its interface will change.
 with stdio inherited. Each checkout has its own manifest directory, so two
 checkouts of one repository do not wait on each other's manifest locks.
 
+On Linux, `shed zig` also sets `ZIG_GLOBAL_CACHE_DIR` to a private overlay view
+under `$SHED_CACHE_DIR/global/v1/view`. Zig compiles the build runner and
+`compiler_rt` into the global cache and holds their manifest locks for the
+compile. The view mounts `shared/{o,p}` and `tools/<id>/{h,z,b}` as lower
+layers over a per-build upper layer, so manifest locks are per build. New or
+changed manifests and new outputs are promoted to the shared layers when Zig
+exits. Seeding uses reflink, so the existing `~/.cache/zig` is not copied.
+`shed zig init` runs through the wrapper too because it touches the global
+cache.
+
 A checkout with no manifests yet copies them, and its configuration blobs, from
 the most recently used sibling cache of the same git repository, and hardlinks
 that sibling's `o/` outputs. Unchanged build steps hit on the first build.
@@ -67,6 +77,7 @@ shed help                   Show usage
 - `SHED_NO_GC=1` disables automatic collection during builds.
 - `SHED_IDLE_DAYS` and `SHED_MAX_SIZE` set the idle window and total budget, defaulting to 14 and 20GiB.
 - `SHED_GC_INTERVAL` sets the minimum time between automatic sweeps, defaulting to 1h. Sizes take binary suffixes: `K`, `M`, `G`, `T`.
+- `SHED_GLOBAL_CACHE=off` disables the global cache overlay and uses the shared global cache directly.
 
 ## Layout
 
@@ -77,13 +88,17 @@ $SHED_CACHE_DIR/
   worktrees/v1/<checkout digest>/lease.lock    shared by builds, exclusive for collection
   worktrees/v1/.coordination                    gate between lease acquisition and removal
   worktrees/v1/.trash/                          caches renamed aside before deletion
+  global/v1/shared/{o,p}/                       shared global-cache outputs and packages
+  global/v1/tools/<id>/{h,z,b}/                 global manifests, ZIR, and builtins per zig binary
+  global/v1/runs/<random>/{upper,work}/         overlay upper layer for one build
+  global/v1/view/                               fixed ZIG_GLOBAL_CACHE_DIR mountpoint
   store/v1/<xx>/<blake3>                        hardlink blobs shared across caches
   bin/zig                                       optional shim installed by `shed setup`
 ```
 
 ## Limits
 
-- Only caches under `SHED_CACHE_DIR` are collected. The shared Zig global cache and package directory stay untouched. A cold build-runner or `compiler_rt` compile in the shared global cache can still make other builds wait on its manifest; local caches no longer contribute to that.
+- Only caches under `SHED_CACHE_DIR` are collected. The legacy Zig global cache and package directory stay untouched; the shared overlay layers under `global/v1` are not collected. The overlay needs Linux user namespaces and overlayfs with `userxattr`; on other systems, or when mounting fails, shed warns and falls back to the shared global cache. An explicit `ZIG_GLOBAL_CACHE_DIR` outside `~/.cache/zig` is left alone. `shed gc` removes overlay run directories older than a day.
 - Whole-cache compilations replace `o/<digest>` by rename and never write inside it, so hardlinking those outputs is safe. `-fincremental` writes outputs in place; shed detects the flag, copies this cache's linked outputs apart, and marks the cache non-shareable. A `build.zig` that sets `compile.incremental = true` is invisible to the wrapper; do not share such a cache.
 - ZIR files under `z/` are never copied or linked. Zig rewrites them in place and records the source inode and mtime, so they never transfer between checkouts.
 - Linux and macOS are supported. The flake and release build those two systems.

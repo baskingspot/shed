@@ -55,6 +55,7 @@ const usage_text =
     \\  SHED_IDLE_DAYS              Idle window for automatic collection
     \\  SHED_MAX_SIZE               Total budget for automatic collection
     \\  SHED_GC_INTERVAL            Minimum time between automatic sweeps (default 1h)
+    \\  SHED_GLOBAL_CACHE=off       Use the shared global cache without the per-build overlay
     \\
 ;
 
@@ -157,6 +158,7 @@ fn runWrap(ctx: Context, args: []const []const u8, stderr: *Io.Writer) !u8 {
         .args = args,
         .self_exe = ctx.self_exe,
         .zig_exe = ctx.zig_exe,
+        .global_overlay = true,
         .out = stderr,
     });
 }

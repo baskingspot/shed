@@ -12,6 +12,7 @@ const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const testing = std.testing;
 
+const global = @import("global.zig");
 const Store = @import("Store.zig");
 const tree = @import("tree.zig");
 
@@ -86,6 +87,10 @@ pub fn collect(store: *Store, alloc: Allocator, opts: Options, now_ns: i64) !Sta
     const worktrees = try store.worktreesDir(alloc);
     const trash_dir = try Io.Dir.path.join(alloc, &.{ worktrees, Store.trash_dir_name });
     try cleanTrash(store, alloc, trash_dir);
+    _ = global.cleanStaleRuns(store, alloc, store.io, now_ns) catch |err| blk: {
+        log.debug("stale run cleanup failed: {t}", .{err});
+        break :blk 0;
+    };
 
     const keys = try store.listKeys(alloc);
     var entries: std.ArrayList(Entry) = .empty;
@@ -400,6 +405,46 @@ test "collect evicts least recently used caches over the budget" {
     try testing.expectEqual(Reason.over_budget, stats.removals[0].reason);
     try testing.expectEqualStrings(old_key, stats.removals[0].key);
     try testing.expect(tree.exists(io, try store.entryDir(alloc, new_key)));
+}
+
+test "collect removes stale overlay runs and keeps fresh ones" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const alloc = arena_state.allocator();
+    const io = testing.io;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", alloc);
+    var store: Store = .init(alloc, io, root);
+    try store.ensure();
+    const p = try global.paths(alloc, &store);
+    try Io.Dir.cwd().createDirPath(io, p.runs);
+
+    const old_run = try Io.Dir.path.join(alloc, &.{ p.runs, "oldrun" });
+    const old_nested = try Io.Dir.path.join(alloc, &.{ old_run, "work", "work" });
+    try Io.Dir.cwd().createDirPath(io, old_nested);
+    try Io.Dir.cwd().setFilePermissions(io, old_nested, .fromMode(0o000), .{});
+    const young_run = try Io.Dir.path.join(alloc, &.{ p.runs, "youngrun" });
+    const young_nested = try Io.Dir.path.join(alloc, &.{ young_run, "work", "work" });
+    try Io.Dir.cwd().createDirPath(io, young_nested);
+    try Io.Dir.cwd().setFilePermissions(io, young_nested, .fromMode(0o000), .{});
+
+    const old_time: i64 = 1_000_000_000_000_000_000;
+    try Io.Dir.cwd().setTimestamps(io, old_run, .{
+        .access_timestamp = .{ .new = .{ .nanoseconds = old_time } },
+        .modify_timestamp = .{ .new = .{ .nanoseconds = old_time } },
+    });
+    const now = old_time + global.stale_run_ns + 1;
+    try Io.Dir.cwd().setTimestamps(io, young_run, .{
+        .access_timestamp = .{ .new = .{ .nanoseconds = now - 1 } },
+        .modify_timestamp = .{ .new = .{ .nanoseconds = now - 1 } },
+    });
+
+    const stats = try collect(&store, alloc, .{}, now);
+    try testing.expectEqual(@as(usize, 0), stats.scanned);
+    try testing.expect(!tree.exists(io, old_run));
+    try testing.expect(tree.exists(io, young_run));
 }
 
 test "dry run reports removals without touching the cache" {
