@@ -34,6 +34,62 @@ pub fn size(alloc: Allocator, io: Io, path: []const u8) !u64 {
     return total;
 }
 
+pub const StatusSize = struct {
+    bytes: u64,
+    complete: bool,
+};
+
+/// Apparent size for status output. A child directory can vanish while the
+/// walk passes through it; skip the vanished child and keep moving. If the
+/// walker stalls on repeated FileNotFound errors, stop and mark the total
+/// incomplete instead of failing status.
+pub fn statusSize(alloc: Allocator, io: Io, path: []const u8) !StatusSize {
+    var dir = Io.Dir.cwd().openDir(io, path, .{ .iterate = true }) catch |err| switch (err) {
+        error.FileNotFound, error.NotDir => return .{ .bytes = 0, .complete = true },
+        else => return err,
+    };
+    defer dir.close(io);
+
+    var walker = try dir.walk(alloc);
+    defer walker.deinit();
+
+    var total: u64 = 0;
+    var missing: usize = 0;
+    var complete = true;
+    const max_missing: usize = 64;
+    while (true) {
+        const maybe_entry = walker.next(io) catch |err| switch (err) {
+            error.FileNotFound => {
+                missing += 1;
+                if (missing > max_missing) {
+                    complete = false;
+                    break;
+                }
+                continue;
+            },
+            else => return err,
+        };
+        const entry = maybe_entry orelse break;
+        if (entry.kind != .file) continue;
+        const stat = entry.dir.statFile(io, entry.basename, .{}) catch |err| switch (err) {
+            error.FileNotFound => {
+                missing += 1;
+                if (missing > max_missing) {
+                    complete = false;
+                    break;
+                }
+                continue;
+            },
+            else => {
+                complete = false;
+                continue;
+            },
+        };
+        total +|= stat.size;
+    }
+    return .{ .bytes = total, .complete = complete };
+}
+
 test "size sums files and ignores a missing tree" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
@@ -51,6 +107,11 @@ test "size sums files and ignores a missing tree" {
     const total = try size(alloc, io, root);
     try testing.expectEqual(@as(u64, 8), total);
 
+    const measured = try statusSize(alloc, io, root);
+    try testing.expect(measured.complete);
+    try testing.expectEqual(@as(u64, 8), measured.bytes);
+
     const missing = try Io.Dir.path.join(alloc, &.{ root, "missing" });
     try testing.expectEqual(@as(u64, 0), try size(alloc, io, missing));
+    try testing.expectEqual(@as(u64, 0), (try statusSize(alloc, io, missing)).bytes);
 }

@@ -16,6 +16,7 @@ const stdio = stdx.stdio;
 
 const dedupe = @import("dedupe.zig");
 const gc = @import("gc.zig");
+const global = @import("global.zig");
 const Store = @import("Store.zig");
 const tree = @import("tree.zig");
 const units = @import("units.zig");
@@ -32,7 +33,7 @@ const usage_text =
     \\  shed zig <args...>          Run zig with a managed per-checkout local cache
     \\  shed gc [options]           Remove caches whose checkout is gone, idle, or over budget
     \\  shed dedupe [options]       Hardlink identical outputs across caches
-    \\  shed status                 List managed caches
+    \\  shed status                 List managed caches and apparent layer sizes
     \\  shed setup                  Install a zig shim and print PATH instructions
     \\  shed version                Print the version
     \\  shed help                   Show this text
@@ -43,7 +44,7 @@ const usage_text =
     \\Options for gc:
     \\  -n, --dry-run               Report what would be removed
     \\      --idle-days DAYS        Override the idle window (default 14)
-    \\      --max-size SIZE         Override the total budget (default 20GiB; 0 disables)
+    \\      --max-size SIZE         Override the worktree cache budget (default 20GiB; 0 disables)
     \\
     \\Options for dedupe:
     \\  -n, --dry-run               Report what would be linked
@@ -51,9 +52,10 @@ const usage_text =
     \\Environment:
     \\  SHED_CACHE_DIR              Managed cache root (default $XDG_CACHE_HOME/shed)
     \\  SHED_ZIG                    Real zig binary when PATH holds the shed shim
+    \\  SHED_DISABLE=1              Run the real zig without the wrapper
     \\  SHED_NO_GC=1                Do not collect automatically during builds
     \\  SHED_IDLE_DAYS              Idle window for automatic collection
-    \\  SHED_MAX_SIZE               Total budget for automatic collection
+    \\  SHED_MAX_SIZE               Worktree cache budget for automatic collection
     \\  SHED_GC_INTERVAL            Minimum time between automatic sweeps (default 1h)
     \\  SHED_GLOBAL_CACHE=off       Use the shared global cache without the per-build overlay
     \\
@@ -284,7 +286,24 @@ fn runGc(ctx: Context, rest: []const []const u8, stdout: *Io.Writer, stderr: *Io
             size_writer.buffered(),
         });
     }
+    try writeBudgetScope(stdout, opts.max_size);
     return 0;
+}
+
+fn writeBudgetScope(out: *Io.Writer, max_size: u64) !void {
+    if (max_size == 0) {
+        try out.writeAll(
+            "budget: disabled; worktree caches only; global and store excluded\n",
+        );
+        return;
+    }
+    var size_buf: [32]u8 = undefined;
+    var size_writer: Io.Writer = .fixed(&size_buf);
+    try units.writeSize(&size_writer, max_size);
+    try out.print(
+        "budget: {s} worktree caches only; global and store excluded\n",
+        .{size_writer.buffered()},
+    );
 }
 
 fn runDedupe(ctx: Context, rest: []const []const u8, stdout: *Io.Writer, stderr: *Io.Writer) !u8 {
@@ -358,6 +377,7 @@ fn runStatus(ctx: Context, rest: []const []const u8, stdout: *Io.Writer, stderr:
     try store.ensure();
     const now_ns = wrap.wallNs(ctx.io);
     try stdout.print("{s}\n", .{store.root});
+    try writeSpaceSummary(ctx, &store, stdout);
 
     const keys = try store.listKeys(ctx.alloc);
     if (keys.len == 0) {
@@ -368,10 +388,13 @@ fn runStatus(ctx: Context, rest: []const []const u8, stdout: *Io.Writer, stderr:
     try pad(stdout, "checkout", 40);
     try stdout.print("{s: >10}  {s: >9}  state\n", .{ "size", "last used" });
     var total: u64 = 0;
+    var status_incomplete = false;
     for (keys) |key| {
         const rec = store.readRecord(ctx.alloc, key);
         const cache = try store.cacheDir(ctx.alloc, key);
-        const size = try tree.size(ctx.alloc, ctx.io, cache);
+        const measured = try tree.statusSize(ctx.alloc, ctx.io, cache);
+        const size = measured.bytes;
+        if (!measured.complete) status_incomplete = true;
         total +|= size;
         const last_used = if (rec) |r| r.last_used_ns else 0;
         const checkout = if (rec) |r| r.checkout else key;
@@ -410,10 +433,11 @@ fn runStatus(ctx: Context, rest: []const []const u8, stdout: *Io.Writer, stderr:
     var total_buf: [32]u8 = undefined;
     var total_writer: Io.Writer = .fixed(&total_buf);
     try units.writeSize(&total_writer, total);
-    try stdout.print("total: {d} cache{s}, {s}\n", .{
+    try stdout.print("total: {d} cache{s}, {s}{s}\n", .{
         keys.len,
         if (keys.len == 1) "" else "s",
         total_writer.buffered(),
+        if (status_incomplete) " (incomplete)" else "",
     });
     return 0;
 }
@@ -423,6 +447,38 @@ fn pad(writer: *Io.Writer, text: []const u8, width: usize) !void {
     var i = text.len;
     while (i < width) : (i += 1) try writer.writeByte(' ');
     try writer.writeAll("  ");
+}
+
+fn writeSpaceSummary(ctx: Context, store: *const Store, out: *Io.Writer) !void {
+    const alloc = ctx.alloc;
+    const p = try global.paths(alloc, store);
+    const shared = try tree.statusSize(alloc, ctx.io, p.shared);
+    const tools = try tree.statusSize(alloc, ctx.io, p.tools);
+    const runs = try tree.statusSize(alloc, ctx.io, p.runs);
+    const store_dir = try store.storeDir(alloc);
+    const store_bytes = try tree.statusSize(alloc, ctx.io, store_dir);
+    const global_incomplete = !shared.complete or !tools.complete or !runs.complete;
+
+    var shared_buf: [32]u8 = undefined;
+    var tools_buf: [32]u8 = undefined;
+    var runs_buf: [32]u8 = undefined;
+    var store_buf: [32]u8 = undefined;
+    try out.print("global apparent: shared {s}, tools {s}, runs {s}{s}\n", .{
+        try formatSize(&shared_buf, shared.bytes),
+        try formatSize(&tools_buf, tools.bytes),
+        try formatSize(&runs_buf, runs.bytes),
+        if (global_incomplete) " (incomplete)" else "",
+    });
+    try out.print("store apparent: {s}{s}\n", .{
+        try formatSize(&store_buf, store_bytes.bytes),
+        if (store_bytes.complete) "" else " (incomplete)",
+    });
+}
+
+fn formatSize(buf: *[32]u8, bytes: u64) ![]const u8 {
+    var writer: Io.Writer = .fixed(buf);
+    try units.writeSize(&writer, bytes);
+    return writer.buffered();
 }
 
 fn runSetup(ctx: Context, rest: []const []const u8, stdout: *Io.Writer, stderr: *Io.Writer) !u8 {
@@ -556,10 +612,15 @@ test "gc --dry-run reports a gone checkout" {
     }, "shed", &.{ "gc", "--dry-run" }, &out_writer, &err_writer);
     try testing.expectEqual(@as(u8, 0), code);
     try testing.expectStringStartsWith(out_writer.buffered(), "would remove");
+    try testing.expect(std.mem.find(
+        u8,
+        out_writer.buffered(),
+        "budget: 20 GiB worktree caches only; global and store excluded",
+    ) != null);
     try testing.expect(tree.exists(io, try store.entryDir(alloc, key)));
 }
 
-test "status lists managed caches" {
+test "status lists managed caches and apparent layer bytes" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const alloc = arena_state.allocator();
@@ -572,6 +633,15 @@ test "status lists managed caches" {
     var env: EnvironMap = .init(alloc);
     try env.put("SHED_CACHE_DIR", store_root);
     try env.put("SHED_NO_GC", "1");
+
+    var store: Store = .init(alloc, io, store_root);
+    try store.ensure();
+    const p = try global.paths(alloc, &store);
+    try writeTestFile(alloc, io, p.shared_o, "a", "abc");
+    try writeTestFile(alloc, io, p.shared_p, "b", "defg");
+    try writeTestFile(alloc, io, p.tools, "id/h/c", "12345");
+    try writeTestFile(alloc, io, p.runs, "run/f", "123456");
+    try writeTestFile(alloc, io, try store.storeDir(alloc), "ab/blob", "12345678");
 
     var out_buf: [4096]u8 = undefined;
     var out_writer: Io.Writer = .fixed(&out_buf);
@@ -586,5 +656,28 @@ test "status lists managed caches" {
     }, "shed", &.{"status"}, &out_writer, &err_writer);
     try testing.expectEqual(@as(u8, 0), code);
     try testing.expectStringStartsWith(out_writer.buffered(), store_root);
+    try testing.expect(std.mem.find(
+        u8,
+        out_writer.buffered(),
+        "global apparent: shared 7 B, tools 5 B, runs 6 B\n",
+    ) != null);
+    try testing.expect(std.mem.find(
+        u8,
+        out_writer.buffered(),
+        "store apparent: 8 B\n",
+    ) != null);
     try testing.expect(std.mem.find(u8, out_writer.buffered(), "no managed caches") != null);
+}
+
+fn writeTestFile(
+    alloc: Allocator,
+    io: Io,
+    base: []const u8,
+    rel: []const u8,
+    data: []const u8,
+) !void {
+    const path = try Io.Dir.path.join(alloc, &.{ base, rel });
+    const parent = Io.Dir.path.dirname(path) orelse base;
+    try Io.Dir.cwd().createDirPath(io, parent);
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = data });
 }
