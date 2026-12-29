@@ -119,11 +119,13 @@ Measured on the host on 2026-12-28 (Zig 0.17.1, aarch64-linux, btrfs):
   outputs had different sha256 hashes because the global-cache path is
   embedded in debug info, so content hardlinks would not dedupe them.
 - Overlay layout: `global/v1/shared/{o,p}` and `global/v1/tools/<id>/{h,z,b}`
-  are seeded once from the legacy global cache with `FICLONE` (fallback
-  copy). A 59 MiB, 740-file test seed took 0.06s; the host's 74 GiB legacy
-  `o/` (8,500 directories, 13k files) reflink-cloned in 19.5s and added about
-  0.3 GiB of metadata. `tools/<id>` is keyed by BLAKE3 of the realpath of the
-  zig executable. `h` and `z` are seeded; `b` starts empty because builtin
+  are seeded once from the legacy global cache with `FICLONE` only; when
+  reflink is unsupported they start with a valid empty layout instead of
+  copying bytes. Real IO failures propagate. Promotion still clones when
+  possible and falls back to a plain copy. A 59 MiB, 740-file test seed took 0.06s; the host's 74 GiB
+  legacy `o/` (8,500 directories, 13k files) reflink-cloned in 19.5s and added
+  about 0.3 GiB of metadata. `tools/<id>` is keyed by BLAKE3 of the realpath of
+  the zig executable. `h` and `z` are seeded; `b` starts empty because builtin
   content differs across toolchains.
 - Each invocation creates `runs/<random>/{upper,work}` and mounts an overlay
   at the fixed `global/v1/view` inside a private user and mount namespace
@@ -171,5 +173,9 @@ Measured on the host on 2026-12-28 (Zig 0.17.1, aarch64-linux, btrfs):
   shared global cache. The overlay promotes whole `o/<digest>` directories;
   a crash can leave a partial upper layer under `runs/`, which `shed gc`
   removes after a day.
+- `shed status` reports apparent bytes for `global/v1` shared/tools/runs and
+  `store/v1` even with no worktree caches. `shed gc` budgets worktree caches
+  only; global and store bytes are not counted. `SHED_DISABLE=1` bypasses the
+  wrapper and runs the real `zig`.
 - Whole-cache removal is coarse but safe. Trimming individual entries would
   need the manifest parser that this tool avoids.
