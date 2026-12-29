@@ -25,7 +25,8 @@ under `$SHED_CACHE_DIR/global/v1/view`. Zig compiles the build runner and
 compile. The view mounts `shared/{o,p}` and `tools/<id>/{h,z,b}` as lower
 layers over a per-build upper layer, so manifest locks are per build. New or
 changed manifests and new outputs are promoted to the shared layers when Zig
-exits. Seeding uses reflink, so the existing `~/.cache/zig` is not copied.
+exits 0; a failed or interrupted build discards its private layer. Seeding
+uses reflink, so the existing `~/.cache/zig` is not duplicated.
 `shed zig init` runs through the wrapper too because it touches the global
 cache.
 

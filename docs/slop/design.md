@@ -120,9 +120,11 @@ Measured on the host on 2026-12-28 (Zig 0.17.1, aarch64-linux, btrfs):
   embedded in debug info, so content hardlinks would not dedupe them.
 - Overlay layout: `global/v1/shared/{o,p}` and `global/v1/tools/<id>/{h,z,b}`
   are seeded once from the legacy global cache with `FICLONE` (fallback
-  copy). A 59 MiB, 740-file seed took 0.06s. `tools/<id>` is keyed by BLAKE3
-  of the realpath of the zig executable. `h` and `z` are seeded; `b` starts
-  empty because builtin content differs across toolchains.
+  copy). A 59 MiB, 740-file test seed took 0.06s; the host's 74 GiB legacy
+  `o/` (8,500 directories, 13k files) reflink-cloned in 19.5s and added about
+  0.3 GiB of metadata. `tools/<id>` is keyed by BLAKE3 of the realpath of the
+  zig executable. `h` and `z` are seeded; `b` starts empty because builtin
+  content differs across toolchains.
 - Each invocation creates `runs/<random>/{upper,work}` and mounts an overlay
   at the fixed `global/v1/view` inside a private user and mount namespace
   using `std.os.linux.unshare`/`mount` syscalls (`CLONE_NEWUSER`, uid/gid
@@ -138,15 +140,20 @@ Measured on the host on 2026-12-28 (Zig 0.17.1, aarch64-linux, btrfs):
   `renamePreserve`; upper directories are not renamed directly because
   overlayfs sets `user.overlay.opaque` on them. `h/` manifests are copied to
   a temp file and renamed over the target when content differs (identical
-  copy-ups and `timestamp` are skipped). `p/` files are promoted only on exit
-  0. `z/` is never promoted. Cleanup chmods the mode-000 overlay
-  `work/work` directory before deleting the run; `shed gc` removes runs older
-  than one day.
+  copy-ups and `timestamp` are skipped). Nothing is promoted unless zig exits
+  0: a failed or interrupted build can leave a partial output directory or an
+  unfinalized manifest, and a partial `o/<digest>` in the shared lower layer
+  would poison later hits. `z/` is never promoted. Cleanup chmods the mode-000
+  overlay `work/work` directory before deleting the run; `shed gc` removes
+  runs older than one day.
 - Real concurrency check with the overlay: another process held an exclusive
-  flock on the lower shared `h/89d8...`. Two concurrent `shed zig build` runs
-  in two checkouts both finished in 8.57s without waiting on that lock, and
-  both reused the shared maker and `compiler_rt` outputs. `runs/` and `view/`
-  were empty on the host afterwards.
+  flock on the lower shared `h/2560...` and `h/ef36...`. Two concurrent
+  `shed zig build test` runs in two checkouts both exited 0 in 13.58s total;
+  `strace -f -T -e flock` showed no flock wait above 0.5s in either run, and
+  every flock was on the checkout's local cache or `global/v1/view/h/...` (no
+  lock on the legacy `~/.cache/zig`). `runs/` and `view/` were empty after
+  both exited. A warm rebuild took 2.0s with the compile step cached.
+  `docs/slop/design.md` numbers are from runs on 2026-12-28.
 
 ## Limits kept in view
 

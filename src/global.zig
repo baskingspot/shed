@@ -121,9 +121,10 @@ pub fn overlayLegacyRoot(
         if (raw.len > 0) {
             const explicit = makeAbsolute(alloc, cwd, raw) catch return null;
             if (!pathUnder(explicit, default_dir)) return null;
-            return explicit;
         }
     }
+    // Seed from the root of the legacy cache, not a version subdirectory an
+    // environment may point at; the root holds the outputs worth keeping.
     return default_dir;
 }
 
@@ -401,13 +402,18 @@ fn copyTreeReflink(
                 const parent = Io.Dir.path.dirname(dest) orelse dest_root;
                 try cwd.createDirPath(io, parent);
                 const stat = entry.dir.statFile(io, entry.basename, .{}) catch continue;
-                try copyFileReflink(
+                copyFileReflink(
                     io,
                     src,
                     dest,
                     permissionBits(stat.permissions),
                     options.reflink,
-                );
+                ) catch |err| switch (err) {
+                    // The legacy cache is live while it is seeded; an entry
+                    // replaced mid-walk is a miss later, not a failed seed.
+                    error.FileNotFound => continue,
+                    else => return err,
+                };
             },
             .sym_link => {
                 var link_buf: [4096]u8 = undefined;
@@ -525,6 +531,10 @@ pub fn promote(
     upper_dir: []const u8,
     exit_code: u8,
 ) !void {
+    // A failed or interrupted build can leave a partial output directory or a
+    // manifest that was never finalized. Never publish any of it: a partial
+    // `o/<digest>` in the shared lower layer would poison later hits.
+    if (exit_code != 0) return;
     const p = try paths(alloc, store);
     const tool_dir = try Io.Dir.path.join(alloc, &.{ p.tools, tool_id });
     try ensureToolDirs(alloc, io, tool_dir);
@@ -547,15 +557,13 @@ pub fn promote(
         try Io.Dir.path.join(alloc, &.{ upper_dir, "b" }),
         try Io.Dir.path.join(alloc, &.{ tool_dir, "b" }),
     );
-    if (exit_code == 0) {
-        try promoteEntries(
-            .promote_new,
-            alloc,
-            io,
-            try Io.Dir.path.join(alloc, &.{ upper_dir, "p" }),
-            p.shared_p,
-        );
-    }
+    try promoteEntries(
+        .promote_new,
+        alloc,
+        io,
+        try Io.Dir.path.join(alloc, &.{ upper_dir, "p" }),
+        p.shared_p,
+    );
     // z/ is deliberately never promoted: ZIR is rewritten in place and its
     // header records source metadata from the private view.
 }
@@ -926,7 +934,7 @@ test "promotion copies new entries, replaces manifests, skips existing and z" {
     try testing.expectEqualStrings("zir-bytes", try readRel(alloc, io, tool_dir, "z/zirfile"));
 }
 
-test "a failed exit does not promote package tarballs" {
+test "a failed exit promotes nothing" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const alloc = arena_state.allocator();
@@ -946,13 +954,28 @@ test "a failed exit does not promote package tarballs" {
 
     const upper = try Io.Dir.path.join(alloc, &.{ root, "upper" });
     const pkg = try Io.Dir.path.join(alloc, &.{ upper, "p" });
+    const h = try Io.Dir.path.join(alloc, &.{ upper, "h" });
+    const o = try Io.Dir.path.join(alloc, &.{ upper, "o", "partial" });
     try Io.Dir.cwd().createDirPath(io, pkg);
+    try Io.Dir.cwd().createDirPath(io, h);
+    try Io.Dir.cwd().createDirPath(io, o);
     try Io.Dir.cwd().writeFile(io, .{
         .sub_path = try Io.Dir.path.join(alloc, &.{ pkg, "failed-exit.tar.gz" }),
         .data = "bad",
     });
+    try Io.Dir.cwd().writeFile(io, .{
+        .sub_path = try Io.Dir.path.join(alloc, &.{ h, "partial-manifest" }),
+        .data = "partial",
+    });
+    try Io.Dir.cwd().writeFile(io, .{
+        .sub_path = try Io.Dir.path.join(alloc, &.{ o, "file" }),
+        .data = "partial",
+    });
     try promote(alloc, io, &store, tool_id, upper, 1);
     try testing.expect(!try pathExists(alloc, io, p.shared_p, "failed-exit.tar.gz"));
+    const tool_dir = try Io.Dir.path.join(alloc, &.{ p.tools, tool_id });
+    try testing.expect(!try pathExists(alloc, io, tool_dir, "h/partial-manifest"));
+    try testing.expect(!try pathExists(alloc, io, p.shared_o, "partial"));
 }
 
 test "concurrent promotion of one digest keeps one complete copy" {
@@ -1075,6 +1098,11 @@ test "overlay policy honors explicit global cache and off switch" {
     const explicit_default = overlayLegacyRoot(alloc, &env, cwd) orelse
         return error.TestUnexpectedResult;
     try testing.expectEqualStrings("/home/matt/.cache/zig", explicit_default);
+
+    try env.put("ZIG_GLOBAL_CACHE_DIR", "/home/matt/.cache/zig/0.17.1");
+    const explicit_sub = overlayLegacyRoot(alloc, &env, cwd) orelse
+        return error.TestUnexpectedResult;
+    try testing.expectEqualStrings("/home/matt/.cache/zig", explicit_sub);
 
     try env.put("ZIG_GLOBAL_CACHE_DIR", "/home/matt/.cache/zig-variant");
     try testing.expect(overlayLegacyRoot(alloc, &env, cwd) == null);
