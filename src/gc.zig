@@ -323,7 +323,7 @@ fn cleanTrash(
         };
         const entry = maybe_entry orelse break;
         const path = Io.Dir.path.join(alloc, &.{ trash_dir, entry.name }) catch continue;
-        const measured = tree.statusSize(alloc, store.io, path) catch |err| blk: {
+        const measured = trashEntrySize(alloc, store.io, path) catch |err| blk: {
             log.debug("trash entry {s} could not be measured: {t}", .{ path, err });
             break :blk tree.StatusSize{ .bytes = 0, .complete = false };
         };
@@ -337,6 +337,12 @@ fn cleanTrash(
         stats.bytes +|= measured.bytes;
     }
     return stats;
+}
+
+fn trashEntrySize(alloc: Allocator, io: Io, path: []const u8) !tree.StatusSize {
+    const stat = try Io.Dir.cwd().statFile(io, path, .{});
+    if (stat.kind == .file) return .{ .bytes = stat.size, .complete = true };
+    return tree.statusSize(alloc, io, path);
 }
 
 fn pruneStoreDryRun(
@@ -640,6 +646,8 @@ test "dry run reports removals without touching the cache" {
         &.{ worktrees, Store.trash_dir_name, "pending" },
     );
     try Io.Dir.cwd().createDirPath(io, pending_trash);
+    const loose_trash = try Io.Dir.path.join(alloc, &.{ worktrees, Store.trash_dir_name, "loose" });
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = loose_trash, .data = "fourteen-bytes" });
 
     const now: i64 = 1_000_000_000_000_000_000;
     const old_time = now - global.stale_run_ns - 1;
@@ -649,11 +657,13 @@ test "dry run reports removals without touching the cache" {
     });
     const stats = try collect(&store, alloc, .{ .dry_run = true }, now);
     try testing.expectEqual(@as(usize, 1), stats.removals.len);
-    try testing.expectEqual(@as(usize, 1), stats.trash_entries);
+    try testing.expectEqual(@as(usize, 2), stats.trash_entries);
+    try testing.expectEqual(@as(u64, 14), stats.trash_bytes);
     try testing.expectEqual(@as(usize, 1), stats.stale_runs);
     try testing.expect(tree.exists(io, try store.entryDir(alloc, key)));
     try testing.expect(tree.exists(io, stale_run));
     try testing.expect(tree.exists(io, pending_trash));
+    try testing.expect(tree.exists(io, loose_trash));
 }
 
 test "dry run includes store blobs released by selected caches" {

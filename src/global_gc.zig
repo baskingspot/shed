@@ -122,7 +122,7 @@ pub fn recoverTrash(store: *Store, alloc: Allocator, dry_run: bool) Trash {
         };
         const entry = maybe_entry orelse break;
         const path = Io.Dir.path.join(alloc, &.{ trash_dir, entry.name }) catch continue;
-        const measured = tree.statusSize(alloc, store.io, path) catch |err| blk: {
+        const measured = trashEntrySize(alloc, store.io, path) catch |err| blk: {
             log.debug("global trash entry {s} could not be measured: {t}", .{ path, err });
             break :blk tree.StatusSize{ .bytes = 0, .complete = false };
         };
@@ -136,6 +136,12 @@ pub fn recoverTrash(store: *Store, alloc: Allocator, dry_run: bool) Trash {
         stats.bytes +|= measured.bytes;
     }
     return stats;
+}
+
+fn trashEntrySize(alloc: Allocator, io: Io, path: []const u8) !tree.StatusSize {
+    const stat = try Io.Dir.cwd().statFile(io, path, .{});
+    if (stat.kind == .file) return .{ .bytes = stat.size, .complete = true };
+    return tree.statusSize(alloc, io, path);
 }
 
 fn resetLayer(
@@ -369,12 +375,16 @@ test "trash recovery supports dry-run and real cleanup" {
     const p = try testLayout(alloc, io, &store);
     const pending = try Io.Dir.path.join(alloc, &.{ p.root, trash_dir_name, "pending" });
     try writeTestFile(alloc, io, pending, "blob", "pending");
+    const loose = try Io.Dir.path.join(alloc, &.{ p.root, trash_dir_name, "loose" });
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = loose, .data = "fourteen-bytes" });
 
     const dry = recoverTrash(&store, alloc, true);
-    try testing.expectEqual(@as(usize, 1), dry.entries);
-    try testing.expectEqual(@as(u64, 7), dry.bytes);
+    try testing.expectEqual(@as(usize, 2), dry.entries);
+    try testing.expectEqual(@as(u64, 21), dry.bytes);
     try testing.expect(tree.exists(io, pending));
+    try testing.expect(tree.exists(io, loose));
     const real = recoverTrash(&store, alloc, false);
-    try testing.expectEqual(@as(usize, 1), real.entries);
+    try testing.expectEqual(@as(usize, 2), real.entries);
     try testing.expect(!tree.exists(io, pending));
+    try testing.expect(!tree.exists(io, loose));
 }
