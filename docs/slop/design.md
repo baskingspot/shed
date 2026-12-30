@@ -121,14 +121,10 @@ Measured on the host on 2026-12-28 (Zig 0.17.1, aarch64-linux, btrfs):
   outputs had different sha256 hashes because the global-cache path is
   embedded in debug info, so content hardlinks would not dedupe them.
 - Overlay layout: `global/v2/shared/{o,p}` and `global/v2/tools/<id>/{h,z,b}`
-  are seeded once from the legacy global cache with `FICLONE` only; when
-  reflink is unsupported they start with a valid empty layout instead of
-  copying bytes. Real IO failures propagate. Promotion still clones when
-  possible and falls back to a plain copy. A 59 MiB, 740-file test seed took 0.06s; the host's 74 GiB
-  legacy `o/` (8,500 directories, 13k files) reflink-cloned in 19.5s and added
-  about 0.3 GiB of metadata. `tools/<id>` is keyed by BLAKE3 of the realpath of
-  the zig executable. `h` and `z` are seeded; `b` starts empty because builtin
-  content differs across toolchains.
+  start empty and never read the legacy global cache. Promotion clones when
+  possible and falls back to a plain copy. `tools/<id>` is keyed by BLAKE3 of
+  the realpath of the zig executable. This cold rule avoids stale manifests
+  after a reset and avoids a full copy of the legacy outputs.
 - Each invocation creates `runs/<random>/{upper,work}` and mounts an overlay
   at the fixed `global/v2/view` inside a private user and mount namespace
   using `std.os.linux.unshare`/`mount` syscalls (`CLONE_NEWUSER`, uid/gid
@@ -144,20 +140,20 @@ Measured on the host on 2026-12-28 (Zig 0.17.1, aarch64-linux, btrfs):
   `renamePreserve`; upper directories are not renamed directly because
   overlayfs sets `user.overlay.opaque` on them. `h/` manifests are copied to
   a temp file and renamed over the target when content differs (identical
-  copy-ups and `timestamp` are skipped). Nothing is promoted unless zig exits
-  0: a failed or interrupted build can leave a partial output directory or an
-  unfinalized manifest, and a partial `o/<digest>` in the shared lower layer
-  would poison later hits. `z/` is never promoted. Cleanup chmods the mode-000
+  copy-ups and `timestamp` are skipped). Outputs and builtins are promoted
+  before manifests. Any output failure stops the manifest pass. Nothing is
+  promoted unless zig exits 0: a failed or interrupted build can leave a
+  partial output directory or an unfinalized manifest, and a partial
+  `o/<digest>` in the shared lower layer would poison later hits. `z/` is
+  never promoted. Cleanup chmods the mode-000
   overlay `work/work` directory before deleting the run; `shed gc` removes
   runs older than one day.
-- A new run writes `tool_id` and takes `lease.lock` shared before an atomic
-  rename publishes the directory. It also takes shared leases on the shared
-  layer and its tool layer. These leases stay held through unmount, promotion,
-  and run cleanup. Global collection takes the leases exclusively in
-  nonblocking mode. Runs with missing or invalid metadata stay untouched, so
-  mixed old and new binaries fail closed. Collection does not traverse the
-  legacy `global/v1` layout. A `.no-legacy-seed` marker starts every missing
-  layout empty after eviction, including a layout for a new compiler path.
+- A new run takes `lease.lock` shared before an atomic rename publishes the
+  directory. It also holds `.generation.lock` shared through unmount,
+  promotion, and run cleanup. Global collection takes the generation lease
+  exclusively in nonblocking mode before it scans or resets the generation.
+  Collection does not traverse the legacy `global/v1` layout. Missing layout
+  directories are recreated empty after an interrupted reset.
 - Real concurrency check with the overlay: another process held an exclusive
   flock on the lower shared `h/2560...` and `h/ef36...`. Two concurrent
   `shed zig build test` runs in two checkouts both exited 0 in 13.58s total;

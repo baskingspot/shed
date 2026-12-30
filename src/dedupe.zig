@@ -68,16 +68,18 @@ pub fn run(store: *Store, alloc: Allocator, opts: Options) !Stats {
         if (rec) |r| {
             if (r.incremental) continue;
         }
-        // Hold every included cache through hashing and replacement. Releasing
-        // after the scan would let a build change an output before the rename.
-        var lease = (try store.tryAcquireExclusiveLease(alloc, key)) orelse {
-            stats.busy += 1;
-            continue;
-        };
-        leases.append(alloc, lease) catch |err| {
-            lease.release();
-            return err;
-        };
+        if (!opts.dry_run) {
+            // Hold every included cache through hashing and replacement.
+            // Dry-run replaces nothing and must not stall a wrapped build.
+            var lease = (try store.tryAcquireExclusiveLease(alloc, key)) orelse {
+                stats.busy += 1;
+                continue;
+            };
+            leases.append(alloc, lease) catch |err| {
+                lease.release();
+                return err;
+            };
+        }
 
         const cache = try store.cacheDir(alloc, key);
         const o_dir = try Io.Dir.path.join(alloc, &.{ cache, "o" });
@@ -433,6 +435,9 @@ test "dedupe skips a live cache across processes" {
     var child = try spawnDedupeHelper(alloc, io, test_name, root, key_a);
     defer child.kill(io);
     try testing.expectEqualStrings("ready", try lease_test.readLine(alloc, io, &child));
+    const dry = try run(&store, alloc, .{ .dry_run = true });
+    try testing.expectEqual(@as(usize, 0), dry.busy);
+    try testing.expectEqual(@as(u64, 1), dry.groups_linked);
     const busy = try run(&store, alloc, .{});
     try testing.expectEqual(@as(usize, 1), busy.busy);
     try testing.expectEqual(@as(u64, 0), busy.groups_linked);

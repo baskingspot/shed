@@ -15,6 +15,7 @@
 //! global/v2/shared/{o,p}               shared global-cache outputs and packages
 //! global/v2/tools/<id>/{h,z,b}         global-cache layers per real zig binary
 //! global/v2/runs/<random>/{upper,work} one invocation's overlay upper layer
+//! global/v2/.generation.lock           shared by builds, exclusive for a reset
 //! global/v2/view                       fixed mountpoint for the overlay view
 //! ```
 //!

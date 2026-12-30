@@ -763,7 +763,7 @@ test "an unrecognized run blocks global removal and trash recovery" {
     try testing.expect(tree.exists(io, pending));
 }
 
-test "retention tombstones prevent reseeding and leave v1 intact" {
+test "cold layouts prevent reseeding and leave v1 intact" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const alloc = arena_state.allocator();
@@ -778,10 +778,7 @@ test "retention tombstones prevent reseeding and leave v1 intact" {
     try writeTestFile(alloc, io, root, "global/v1/shared/o/cc/blob", "v1");
     _ = try collect(&store, alloc, .{ .max_size = 1 });
 
-    const legacy = try Io.Dir.path.join(alloc, &.{ root, "legacy" });
-    try writeTestFile(alloc, io, legacy, "h/restored", "bad");
-    try writeTestFile(alloc, io, legacy, "o/bb/blob", "bad");
-    try global.ensureLayout(alloc, io, &store, legacy, test_tool_b);
+    try global.ensureLayout(alloc, io, &store, test_tool_b);
     const restored = try Io.Dir.path.join(alloc, &.{ p.tools, test_tool_b, "h", "restored" });
     try testing.expect(!tree.exists(io, restored));
     const new_marker = try Io.Dir.path.join(alloc, &.{ p.tools, test_tool_b, ".seeded" });
