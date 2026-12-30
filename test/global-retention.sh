@@ -22,6 +22,9 @@ done
 tmp=$(mktemp -d)
 pids=()
 cleanup() {
+	for started in "$tmp"/pause/*.started; do
+		kill "$(cat "$started")" 2>/dev/null || true
+	done
 	for pid in "${pids[@]}"; do
 		kill "$pid" 2>/dev/null || true
 	done
@@ -82,7 +85,7 @@ ZIG
 snapshot() {
 	local output=$1
 	shift
-	find "$@" -type f -printf '%p %i %s\n' | sort >"$output"
+	find "$@" \( -type d -perm 000 -prune \) -o -type f -printf '%p %i %s\n' | sort >"$output"
 }
 
 assert_same() {
@@ -176,6 +179,7 @@ snapshot "$tmp/v1.active" "$v1"
 snapshot "$tmp/active.after" "$v2/shared" "$active_tool"
 assert_same "$tmp/v1.before" "$tmp/v1.active"
 assert_same "$tmp/active.before" "$tmp/active.after"
+[[ -d $new_run ]] || fail "live v2 run was collected"
 
 # Clean exits remove both run directories. Later GC must not change either old cache.
 touch "$tmp/pause/old.release"
