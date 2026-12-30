@@ -111,6 +111,7 @@ cat >"$pause_zig" <<'SH'
 #!/usr/bin/env bash
 set -euo pipefail
 printf '%s\n' "$$" >"$PAUSE_DIR/$PAUSE_NAME.started"
+id -u >"$PAUSE_DIR/$PAUSE_NAME.uid"
 while [[ ! -e $PAUSE_DIR/$PAUSE_NAME.release ]]; do
 	sleep 0.05
 done
@@ -146,6 +147,11 @@ make_project "$tmp/after-project"
 	SHED_ZIG="$REAL_ZIG" "$NEW_SHED" zig build --summary all
 ) >"$tmp/seed-new-second.log" 2>&1
 [[ -d $v1 && -d $v2/shared/o ]] || fail "serial v1/v2 setup failed"
+(
+	cd "$tmp/seed-project"
+	SHED_ZIG="$REAL_ZIG" "$NEW_SHED" zig env
+) >"$tmp/env.log" 2>&1
+grep -q 'global/v2/view' "$tmp/env.log" || fail "zig env did not use the v2 view"
 
 # Keep one v1 and one v2 generation live across different checkouts.
 env -C "$tmp/old-project" PAUSE_DIR="$tmp/pause" PAUSE_NAME=old \
@@ -158,6 +164,7 @@ new_pid=$!
 pids+=("$new_pid")
 wait_for_file "$tmp/pause/old.started"
 wait_for_file "$tmp/pause/new.started"
+[[ $(cat "$tmp/pause/new.uid") == $(id -u) ]] || fail "v2 changed the compiler uid"
 
 old_run=
 new_run=
