@@ -189,20 +189,29 @@ pub fn main(init: std.process.Init) !u8 {
         .palette = palette,
     };
     return runCli(ctx, argv[0], argv[1..], stdout, stderr) catch |err| {
-        const printed = switch (err) {
-            error.NoCacheDirectory => stderr.writeAll(
-                "shed: cannot determine the cache root; set SHED_CACHE_DIR or HOME\n",
-            ),
-            error.ZigNotFound => stderr.writeAll(
-                "shed: cannot find zig; set SHED_ZIG or put zig on PATH\n",
-            ),
-            else => stderr.print("shed: {t}\n", .{err}),
-        };
-        printed catch |print_err| {
+        writeTopError(stderr, err) catch |print_err| {
             log.debug("error output failed: {t}", .{print_err});
         };
         return 1;
     };
+}
+
+fn writeTopError(stderr: *Io.Writer, err: anyerror) !void {
+    switch (err) {
+        error.NoCacheDirectory => try stderr.writeAll(
+            "shed: cannot determine the cache root; set SHED_CACHE_DIR or HOME\n",
+        ),
+        error.ZigNotFound => try stderr.writeAll(
+            "shed: cannot find zig; set SHED_ZIG or put zig on PATH\n",
+        ),
+        error.UnrecognizedGlobalLayout => try stderr.writeAll(
+            "shed: global/v2 layout is not recognized; inspect $SHED_CACHE_DIR/global/v2\n",
+        ),
+        error.IncompleteGlobalAccounting => try stderr.writeAll(
+            "shed: global/v2 size accounting was incomplete; retry when no build is running\n",
+        ),
+        else => try stderr.print("shed: {t}\n", .{err}),
+    }
 }
 
 pub fn runCli(
@@ -1073,6 +1082,24 @@ test "gc errors quote the option and point at gc help" {
     try testing.expectStringStartsWith(
         err_writer2.buffered(),
         "shed gc: invalid --idle-days 'nope': expected a whole number of days\n",
+    );
+}
+
+test "top-level errors explain global layout failures" {
+    var buf: [512]u8 = undefined;
+    var writer: Io.Writer = .fixed(&buf);
+    try writeTopError(&writer, error.UnrecognizedGlobalLayout);
+    try testing.expectStringStartsWith(
+        writer.buffered(),
+        "shed: global/v2 layout is not recognized; inspect $SHED_CACHE_DIR/global/v2\n",
+    );
+
+    var buf2: [512]u8 = undefined;
+    var writer2: Io.Writer = .fixed(&buf2);
+    try writeTopError(&writer2, error.IncompleteGlobalAccounting);
+    try testing.expectStringStartsWith(
+        writer2.buffered(),
+        "shed: global/v2 size accounting was incomplete; retry when no build is running\n",
     );
 }
 
