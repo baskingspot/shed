@@ -22,8 +22,7 @@ const tree = @import("tree.zig");
 
 const log = std.log.scoped(.shed);
 
-pub const GlobalKind = global_gc.Kind;
-pub const GlobalEntry = global_gc.Entry;
+pub const GlobalState = global_gc.State;
 pub const GlobalStats = global_gc.Stats;
 
 // ast-grep-ignore: public-struct-field-default -- options bag: callers override one knob
@@ -64,6 +63,10 @@ pub const Stats = struct {
     busy: usize,
     store_files: u64,
     store_bytes: u64,
+    trash_entries: usize,
+    trash_bytes: u64,
+    stale_runs: usize,
+    stale_run_bytes: u64,
     global: GlobalStats,
 
     pub const empty: Stats = .{
@@ -75,6 +78,10 @@ pub const Stats = struct {
         .busy = 0,
         .store_files = 0,
         .store_bytes = 0,
+        .trash_entries = 0,
+        .trash_bytes = 0,
+        .stale_runs = 0,
+        .stale_run_bytes = 0,
         .global = .empty,
     };
 };
@@ -93,24 +100,30 @@ const Mark = struct {
     reason: Reason,
 };
 
+const TrashStats = struct {
+    entries: usize = 0,
+    bytes: u64 = 0,
+};
+
 pub fn collect(store: *Store, alloc: Allocator, opts: Options, now_ns: i64) !Stats {
     try store.ensure();
     const worktrees = try store.worktreesDir(alloc);
     const trash_dir = try Io.Dir.path.join(alloc, &.{ worktrees, Store.trash_dir_name });
     var global_stats: GlobalStats = .empty;
-    if (opts.global_max_size > 0) {
-        global_stats = try global_gc.collect(store, alloc, .{
-            .max_size = opts.global_max_size,
-            .dry_run = opts.dry_run,
-        });
-    }
-    if (!opts.dry_run) {
-        try cleanTrash(store, alloc, trash_dir);
-        _ = global.cleanStaleRuns(store, alloc, store.io, now_ns) catch |err| blk: {
-            log.debug("stale run cleanup failed: {t}", .{err});
-            break :blk 0;
-        };
-    }
+    const global_trash = global_gc.recoverTrash(store, alloc, opts.dry_run);
+    global_stats.trash_entries = global_trash.entries;
+    global_stats.trash_bytes = global_trash.bytes;
+    const trash_stats = try cleanTrash(store, alloc, trash_dir, opts.dry_run);
+    const stale_stats = global.cleanStaleRunsWithOptions(
+        store,
+        alloc,
+        store.io,
+        now_ns,
+        .{ .dry_run = opts.dry_run },
+    ) catch |err| blk: {
+        log.debug("stale run cleanup failed: {t}", .{err});
+        break :blk .{};
+    };
 
     const keys = try store.listKeys(alloc);
     var entries: std.ArrayList(Entry) = .empty;
@@ -171,7 +184,10 @@ pub fn collect(store: *Store, alloc: Allocator, opts: Options, now_ns: i64) !Sta
     }
 
     var stats: Stats = .empty;
-    stats.global = global_stats;
+    stats.trash_entries = trash_stats.entries;
+    stats.trash_bytes = trash_stats.bytes;
+    stats.stale_runs = stale_stats.count;
+    stats.stale_run_bytes = stale_stats.bytes;
     stats.scanned = entries.items.len;
     stats.remaining_count = entries.items.len;
     stats.remaining_bytes = total_bytes;
@@ -249,9 +265,24 @@ pub fn collect(store: *Store, alloc: Allocator, opts: Options, now_ns: i64) !Sta
     stats.remaining_count -= stats.removals.len;
     stats.remaining_bytes = total_bytes -| stats.removed_bytes;
 
-    const pruned = try store.pruneStore(alloc, opts.dry_run);
+    const pruned = if (opts.dry_run)
+        try pruneStoreDryRun(store, alloc, stats.removals)
+    else
+        try store.pruneStore(alloc, false);
     stats.store_files = pruned.files;
     stats.store_bytes = pruned.bytes;
+
+    if (opts.global_max_size > 0) {
+        const collected = global_gc.collect(store, alloc, .{
+            .max_size = opts.global_max_size,
+            .dry_run = opts.dry_run,
+        });
+        global_stats.state = collected.state;
+        global_stats.bytes = collected.bytes;
+        global_stats.reason = collected.reason;
+        if (!opts.dry_run) _ = global_gc.recoverTrash(store, alloc, false);
+    }
+    stats.global = global_stats;
     return stats;
 }
 
@@ -270,20 +301,105 @@ fn uniqueTrashPath(alloc: Allocator, io: Io, trash_dir: []const u8, key: []const
     return Io.Dir.path.join(alloc, &.{ trash_dir, name });
 }
 
-fn cleanTrash(store: *Store, alloc: Allocator, trash_dir: []const u8) !void {
+fn cleanTrash(
+    store: *Store,
+    alloc: Allocator,
+    trash_dir: []const u8,
+    dry_run: bool,
+) !TrashStats {
     const open_result = Io.Dir.cwd().openDir(store.io, trash_dir, .{ .iterate = true });
     var dir = open_result catch |err| switch (err) {
-        error.FileNotFound => return,
+        error.FileNotFound => return .{},
         else => return err,
     };
     defer dir.close(store.io);
 
+    var stats: TrashStats = .{};
     var it = dir.iterate();
     while (try it.next(store.io)) |entry| {
         const path = try Io.Dir.path.join(alloc, &.{ trash_dir, entry.name });
-        Io.Dir.cwd().deleteTree(store.io, path) catch |err| {
-            log.debug("trash entry {s} was not removed: {t}", .{ path, err });
-        };
+        const measured = try tree.statusSize(alloc, store.io, path);
+        if (!measured.complete) continue;
+        if (!dry_run) {
+            Io.Dir.cwd().deleteTree(store.io, path) catch |err| {
+                log.debug("trash entry {s} was not removed: {t}", .{ path, err });
+                continue;
+            };
+        }
+        stats.entries += 1;
+        stats.bytes +|= measured.bytes;
+    }
+    return stats;
+}
+
+fn pruneStoreDryRun(
+    store: *Store,
+    alloc: Allocator,
+    removals: []const Removal,
+) !Store.PruneStats {
+    const removed_links = try removedLinks(store, alloc, removals);
+    const store_dir = try store.storeDir(alloc);
+    var dir = Io.Dir.cwd().openDir(
+        store.io,
+        store_dir,
+        .{ .iterate = true },
+    ) catch |err| switch (err) {
+        error.FileNotFound => return .empty,
+        else => return err,
+    };
+    defer dir.close(store.io);
+
+    var stats: Store.PruneStats = .empty;
+    var walker = try dir.walk(alloc);
+    defer walker.deinit();
+    while (try walker.next(store.io)) |entry| {
+        if (entry.kind != .file) continue;
+        const stat = entry.dir.statFile(store.io, entry.basename, .{}) catch continue;
+        const inode: u64 = @intCast(stat.inode);
+        const removed = removed_links.get(inode) orelse 0;
+        const link_count: u64 = @intCast(stat.nlink);
+        if (link_count -| removed > 1) continue;
+        stats.files += 1;
+        stats.bytes +|= stat.size;
+    }
+    return stats;
+}
+
+fn removedLinks(
+    store: *Store,
+    alloc: Allocator,
+    removals: []const Removal,
+) !std.AutoHashMap(u64, u64) {
+    var links: std.AutoHashMap(u64, u64) = .init(alloc);
+    for (removals) |removal| {
+        const cache = try store.cacheDir(alloc, removal.key);
+        try countCacheLinks(store, alloc, cache, &links);
+    }
+    return links;
+}
+
+fn countCacheLinks(
+    store: *Store,
+    alloc: Allocator,
+    cache: []const u8,
+    links: *std.AutoHashMap(u64, u64),
+) !void {
+    var dir = Io.Dir.cwd().openDir(store.io, cache, .{ .iterate = true }) catch |err| switch (err) {
+        error.FileNotFound => return,
+        else => return err,
+    };
+    defer dir.close(store.io);
+    var walker = try dir.walk(alloc);
+    defer walker.deinit();
+
+    while (try walker.next(store.io)) |entry| {
+        if (entry.kind != .file) continue;
+        const stat = entry.dir.statFile(store.io, entry.basename, .{}) catch continue;
+        if (stat.nlink <= 1) continue;
+        const inode: u64 = @intCast(stat.inode);
+        const gop = try links.getOrPut(inode);
+        if (!gop.found_existing) gop.value_ptr.* = 0;
+        gop.value_ptr.* += 1;
     }
 }
 
@@ -313,11 +429,20 @@ fn makeEntry(
     });
 }
 
-fn makeRunMetadata(alloc: Allocator, io: Io, run_dir: []const u8) !void {
-    try Io.Dir.cwd().writeFile(io, .{
-        .sub_path = try Io.Dir.path.join(alloc, &.{ run_dir, global.run_tool_id_name }),
-        .data = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-    });
+fn writeTestFile(
+    alloc: Allocator,
+    io: Io,
+    base: []const u8,
+    rel: []const u8,
+    data: []const u8,
+) !void {
+    const path = try Io.Dir.path.join(alloc, &.{ base, rel });
+    const parent = Io.Dir.path.dirname(path) orelse base;
+    try Io.Dir.cwd().createDirPath(io, parent);
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = data });
+}
+
+fn makeRunLease(alloc: Allocator, io: Io, run_dir: []const u8) !void {
     try Io.Dir.cwd().writeFile(io, .{
         .sub_path = try Io.Dir.path.join(alloc, &.{ run_dir, global.run_lease_name }),
         .data = "",
@@ -457,10 +582,12 @@ test "collect removes stale overlay runs and keeps fresh ones" {
     const old_nested = try Io.Dir.path.join(alloc, &.{ old_run, "work", "work" });
     try Io.Dir.cwd().createDirPath(io, old_nested);
     try Io.Dir.cwd().setFilePermissions(io, old_nested, .fromMode(0o000), .{});
+    try makeRunLease(alloc, io, old_run);
     const young_run = try Io.Dir.path.join(alloc, &.{ p.runs, "youngrun" });
     const young_nested = try Io.Dir.path.join(alloc, &.{ young_run, "work", "work" });
     try Io.Dir.cwd().createDirPath(io, young_nested);
     try Io.Dir.cwd().setFilePermissions(io, young_nested, .fromMode(0o000), .{});
+    try makeRunLease(alloc, io, young_run);
 
     const tool_id = try Store.keyFor(alloc, "/zig/bin/zig");
     for ([_][]const u8{ old_run, young_run }) |run_dir| {
@@ -483,6 +610,7 @@ test "collect removes stale overlay runs and keeps fresh ones" {
 
     const stats = try collect(&store, alloc, .{}, now);
     try testing.expectEqual(@as(usize, 0), stats.scanned);
+    try testing.expectEqual(@as(usize, 1), stats.stale_runs);
     try testing.expect(!tree.exists(io, old_run));
     try testing.expect(tree.exists(io, young_run));
 }
@@ -506,7 +634,7 @@ test "dry run reports removals without touching the cache" {
     const p = try global.paths(alloc, &store);
     const stale_run = try Io.Dir.path.join(alloc, &.{ p.runs, "stale" });
     try Io.Dir.cwd().createDirPath(io, stale_run);
-    try makeRunMetadata(alloc, io, stale_run);
+    try makeRunLease(alloc, io, stale_run);
     const worktrees = try store.worktreesDir(alloc);
     const pending_trash = try Io.Dir.path.join(
         alloc,
@@ -522,7 +650,50 @@ test "dry run reports removals without touching the cache" {
     });
     const stats = try collect(&store, alloc, .{ .dry_run = true }, now);
     try testing.expectEqual(@as(usize, 1), stats.removals.len);
+    try testing.expectEqual(@as(usize, 1), stats.trash_entries);
+    try testing.expectEqual(@as(usize, 1), stats.stale_runs);
     try testing.expect(tree.exists(io, try store.entryDir(alloc, key)));
     try testing.expect(tree.exists(io, stale_run));
     try testing.expect(tree.exists(io, pending_trash));
+}
+
+test "dry run includes store blobs released by selected caches" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const alloc = arena_state.allocator();
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", alloc);
+    var store: Store = .init(alloc, io, root);
+    try store.ensure();
+
+    const live = try Io.Dir.path.join(alloc, &.{ root, "live" });
+    try Io.Dir.cwd().createDirPath(io, live);
+    const gone = try Io.Dir.path.join(alloc, &.{ root, "gone" });
+    const live_key = try Store.keyFor(alloc, live);
+    const gone_key = try Store.keyFor(alloc, gone);
+    try makeEntry(&store, alloc, root, live_key, live, 1_000, "live");
+    try makeEntry(&store, alloc, root, gone_key, gone, 1_000, "gone");
+
+    const store_dir = try store.storeDir(alloc);
+    const blob_a = try Io.Dir.path.join(alloc, &.{ store_dir, "aa", "one" });
+    const blob_b = try Io.Dir.path.join(alloc, &.{ store_dir, "bb", "two" });
+    try writeTestFile(alloc, io, store_dir, "aa/one", "abc");
+    try writeTestFile(alloc, io, store_dir, "bb/two", "defg");
+    const gone_cache = try store.cacheDir(alloc, gone_key);
+    const live_cache = try store.cacheDir(alloc, live_key);
+    const gone_a = try Io.Dir.path.join(alloc, &.{ gone_cache, "o", "a" });
+    const gone_b = try Io.Dir.path.join(alloc, &.{ gone_cache, "o", "b" });
+    const live_b = try Io.Dir.path.join(alloc, &.{ live_cache, "o", "b" });
+    try Io.Dir.hardLink(Io.Dir.cwd(), blob_a, Io.Dir.cwd(), gone_a, io, .{});
+    try Io.Dir.hardLink(Io.Dir.cwd(), blob_b, Io.Dir.cwd(), gone_b, io, .{});
+    try Io.Dir.hardLink(Io.Dir.cwd(), blob_b, Io.Dir.cwd(), live_b, io, .{});
+
+    const stats = try collect(&store, alloc, .{ .dry_run = true }, 1_000);
+    try testing.expectEqual(@as(usize, 1), stats.removals.len);
+    try testing.expectEqual(@as(u64, 1), stats.store_files);
+    try testing.expectEqual(@as(u64, 3), stats.store_bytes);
+    try testing.expect(tree.exists(io, blob_a));
+    try testing.expect(tree.exists(io, blob_b));
 }

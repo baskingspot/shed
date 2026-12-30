@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Run with `just test-global-retention /path/to/origin-main-shed /path/to/zig`.
-# The test uses real Zig only inside a temporary HOME and cache root.
+# The test uses real Zig only inside a private tmpfs and cache root.
 set -euo pipefail
 shopt -s nullglob
 
@@ -19,7 +19,7 @@ done
 	exit 77
 }
 
-tmp=$(mktemp -d)
+tmp=$(mktemp -d /dev/shm/shed-retention.XXXXXX)
 pids=()
 cleanup() {
 	for started in "$tmp"/pause/*.started; do
@@ -112,7 +112,7 @@ cat >"$pause_zig" <<'SH'
 set -euo pipefail
 printf '%s\n' "$$" >"$PAUSE_DIR/$PAUSE_NAME.started"
 while [[ ! -e $PAUSE_DIR/$PAUSE_NAME.release ]]; do
-    sleep 0.05
+	sleep 0.05
 done
 exec "$REAL_ZIG" "$@"
 SH
@@ -132,13 +132,22 @@ make_project "$tmp/new-project"
 make_project "$tmp/interrupted-project"
 make_project "$tmp/after-project"
 
+# Reuse one checkout serially across v2, v1, and v2 wrappers.
 (
 	cd "$tmp/seed-project"
 	SHED_ZIG="$REAL_ZIG" "$NEW_SHED" zig build --summary all
-) >"$tmp/seed.log" 2>&1
-[[ -d $v2/shared/o ]] || fail "the new wrapper did not create global/v2"
+) >"$tmp/seed-new-first.log" 2>&1
+(
+	cd "$tmp/seed-project"
+	SHED_ZIG="$REAL_ZIG" "$OLD_SHED" zig build --summary all
+) >"$tmp/seed-old.log" 2>&1
+(
+	cd "$tmp/seed-project"
+	SHED_ZIG="$REAL_ZIG" "$NEW_SHED" zig build --summary all
+) >"$tmp/seed-new-second.log" 2>&1
+[[ -d $v1 && -d $v2/shared/o ]] || fail "serial v1/v2 setup failed"
 
-# Keep one v1 and one v2 lower layer mounted. The old wrapper knows only v1.
+# Keep one v1 and one v2 generation live across different checkouts.
 env -C "$tmp/old-project" PAUSE_DIR="$tmp/pause" PAUSE_NAME=old \
 	SHED_ZIG="$pause_zig" "$OLD_SHED" zig build --summary all >"$tmp/old.log" 2>&1 &
 old_pid=$!
@@ -154,58 +163,46 @@ old_run=
 new_run=
 for run in "$v1/runs"/*; do
 	[[ -d $run ]] || continue
-	[[ ! -e $run/tool_id ]] || fail "the old wrapper published v2 metadata"
 	old_run=$run
 done
 for run in "$v2/runs"/*; do
-	[[ -d $run ]] || continue
-	[[ -f $run/tool_id && -f $run/lease.lock ]] || fail "incomplete v2 run"
+	[[ -d $run && -f $run/lease.lock ]] || continue
 	new_run=$run
 done
 [[ -n $old_run && -n $new_run ]] || fail "missing live old or new run"
-pause_tool_id=$(cat "$new_run/tool_id")
-active_tool="$v2/tools/$pause_tool_id"
-[[ -d $active_tool ]] || fail "missing active v2 tool layer"
 
-snapshot "$tmp/v1.before" "$v1"
-snapshot "$tmp/active.before" "$v2/shared" "$active_tool"
-"$NEW_SHED" gc -n --global-max-size=1 >"$tmp/active-dry.log" 2>&1
-snapshot "$tmp/v1.dry" "$v1"
-snapshot "$tmp/active.dry" "$v2/shared" "$active_tool"
-assert_same "$tmp/v1.before" "$tmp/v1.dry"
-assert_same "$tmp/active.before" "$tmp/active.dry"
-"$NEW_SHED" gc --global-max-size=1 >"$tmp/active-gc.log" 2>&1
-snapshot "$tmp/v1.active" "$v1"
-snapshot "$tmp/active.after" "$v2/shared" "$active_tool"
-assert_same "$tmp/v1.before" "$tmp/v1.active"
-assert_same "$tmp/active.before" "$tmp/active.after"
+snapshot "$tmp/busy-v1.before" "$v1"
+snapshot "$tmp/busy-v2.before" "$v2/shared" "$v2/tools"
+"$NEW_SHED" gc -n --global-max-size=1 >"$tmp/busy-dry.log" 2>&1
+snapshot "$tmp/busy-v1.dry" "$v1"
+snapshot "$tmp/busy-v2.dry" "$v2/shared" "$v2/tools"
+assert_same "$tmp/busy-v1.before" "$tmp/busy-v1.dry"
+assert_same "$tmp/busy-v2.before" "$tmp/busy-v2.dry"
+"$NEW_SHED" gc --global-max-size=1 >"$tmp/busy-gc.log" 2>&1
+snapshot "$tmp/busy-v1.after" "$v1"
+snapshot "$tmp/busy-v2.after" "$v2/shared" "$v2/tools"
+assert_same "$tmp/busy-v1.before" "$tmp/busy-v1.after"
+assert_same "$tmp/busy-v2.before" "$tmp/busy-v2.after"
 [[ -d $new_run ]] || fail "live v2 run was collected"
+grep -q 'not collected' "$tmp/busy-gc.log" || fail "busy generation was not reported"
 
-# Clean exits remove both run directories. Later GC must not change either old cache.
+# Clean exits remove both run directories.
 touch "$tmp/pause/old.release"
 wait "$old_pid"
+rm -f "$tmp/pause/old.started"
 [[ ! -e $old_run ]] || fail "old run survived a clean exit"
 touch "$tmp/pause/new.release"
 wait "$new_pid"
+rm -f "$tmp/pause/new.started"
 [[ ! -e $new_run ]] || fail "new run survived a clean exit"
-"$NEW_SHED" status >"$tmp/status.log" 2>&1
-grep -q 'legacy global/v1: present (outside gc)' "$tmp/status.log" ||
-	fail "status did not report legacy global/v1"
 
-# An unknown v2 run fails closed, including interrupted trash recovery.
+# Leave an unknown run for diagnostics and a recognized run to interrupt.
 unknown_run="$v2/runs/unknown"
 mkdir -p "$unknown_run/upper"
 pending="$v2/.trash/pending"
 mkdir -p "$pending"
 printf 'pending\n' >"$pending/blob"
-snapshot "$tmp/blocked-v1.before" "$v1"
-snapshot "$tmp/blocked-legacy.before" "$legacy"
-snapshot "$tmp/blocked-v2.before" "$v2/shared" "$v2/tools" "$v2/.trash"
-"$NEW_SHED" gc --global-max-size=1 >"$tmp/blocked-gc.log" 2>&1
-snapshot "$tmp/blocked-v2.after" "$v2/shared" "$v2/tools" "$v2/.trash"
-assert_same "$tmp/blocked-v2.before" "$tmp/blocked-v2.after"
-
-# A killed recognized run becomes stale-cleanable. It does not unblock the unknown run.
+printf 'package\n' >"$v2/shared/p/package"
 env -C "$tmp/interrupted-project" PAUSE_DIR="$tmp/pause" PAUSE_NAME=interrupted \
 	SHED_ZIG="$pause_zig" "$NEW_SHED" zig build --summary all >"$tmp/interrupted.log" 2>&1 &
 interrupted_pid=$!
@@ -213,59 +210,60 @@ pids+=("$interrupted_pid")
 wait_for_file "$tmp/pause/interrupted.started"
 interrupted_run=
 for run in "$v2/runs"/*; do
-	[[ -d $run && -f $run/tool_id ]] || continue
+	[[ -d $run && -f $run/lease.lock ]] || continue
 	interrupted_run=$run
 done
 [[ -n $interrupted_run ]] || fail "missing recognized run to interrupt"
 kill "$interrupted_pid"
 kill "$(cat "$tmp/pause/interrupted.started")" 2>/dev/null || true
 wait "$interrupted_pid" 2>/dev/null || true
+rm -f "$tmp/pause/interrupted.started"
 [[ -d $interrupted_run ]] || fail "interrupted run was cleaned synchronously"
 touch -d '2 days ago' "$interrupted_run"
-"$NEW_SHED" gc --global-max-size=1 >"$tmp/interrupted-gc.log" 2>&1
-[[ ! -e $interrupted_run ]] || fail "stale recognized run was not recovered"
-[[ -d $unknown_run && -f $pending/blob ]] || fail "unknown run stopped blocking GC"
-snapshot "$tmp/blocked-v2.interrupted" "$v2/shared" "$v2/tools" "$v2/.trash"
-snapshot "$tmp/blocked-v1.after" "$v1"
-snapshot "$tmp/blocked-legacy.after" "$legacy"
-assert_same "$tmp/blocked-v2.before" "$tmp/blocked-v2.interrupted"
-assert_same "$tmp/blocked-v1.before" "$tmp/blocked-v1.after"
-assert_same "$tmp/blocked-legacy.before" "$tmp/blocked-legacy.after"
 
-# Remove only the synthetic blocker. Dry-run still preserves trash and every layer.
-rm -rf "$unknown_run"
-snapshot "$tmp/final-v1.before" "$v1"
-snapshot "$tmp/final-legacy.before" "$legacy"
-snapshot "$tmp/final-v2.before" "$v2/shared" "$v2/tools" "$v2/.trash"
+# Dry-run reports the aggregate, stale run, and trash without changing anything.
+snapshot "$tmp/dry-v1.before" "$v1"
+snapshot "$tmp/dry-legacy.before" "$legacy"
+snapshot "$tmp/dry-v2.before" "$v2"
 "$NEW_SHED" gc -n --global-max-size=1 >"$tmp/final-dry.log" 2>&1
-snapshot "$tmp/final-v2.dry" "$v2/shared" "$v2/tools" "$v2/.trash"
-assert_same "$tmp/final-v2.before" "$tmp/final-v2.dry"
-"$NEW_SHED" gc --global-max-size=1 >"$tmp/final-gc.log" 2>&1
-snapshot "$tmp/final-v1.after" "$v1"
-snapshot "$tmp/final-legacy.after" "$legacy"
-assert_same "$tmp/final-v1.before" "$tmp/final-v1.after"
-assert_same "$tmp/final-legacy.before" "$tmp/final-legacy.after"
-[[ -f $v2/.no-legacy-seed ]] || fail "missing retention tombstone"
-[[ ! -e $pending ]] || fail "pending trash was not recovered"
-if [[ -n $(find "$v2/shared/o" -mindepth 1 -maxdepth 1 -type d ! -name '.*' -print -quit) ]]; then
-	fail "shared outputs survived final eviction"
-fi
-if [[ -n $(find "$v2/tools" -type f ! -name '.seeded' -print -quit) ]]; then
-	fail "tool contents survived final eviction"
-fi
-markers=("$v2/tools"/*/.seeded)
-[[ ${#markers[@]} -gt 0 ]] || fail "tool seed markers were removed"
-for marker in "${markers[@]}"; do
-	[[ -f $marker ]] || fail "invalid tool seed marker: $marker"
-done
+snapshot "$tmp/dry-v2.after" "$v2"
+assert_same "$tmp/dry-v2.before" "$tmp/dry-v2.after"
+grep -q 'global: would reset outputs and tool layers' "$tmp/final-dry.log" ||
+	fail "dry-run did not report the aggregate reset"
+grep -q 'stale runs: would remove 1 run' "$tmp/final-dry.log" ||
+	fail "dry-run did not report the stale run"
+grep -q 'global trash: would recover 1 entry' "$tmp/final-dry.log" ||
+	fail "dry-run did not report global trash"
 
-# A new tool id must stay cold. The first build misses; the second one hits.
+# The quiescent reset ignores the unknown run, recovers trash, and preserves old caches.
+"$NEW_SHED" gc --global-max-size=1 >"$tmp/final-gc.log" 2>&1
+[[ ! -e $interrupted_run ]] || fail "stale recognized run was not recovered"
+[[ -d $unknown_run ]] || fail "unknown run was removed"
+[[ ! -e $pending ]] || fail "pending trash was not recovered"
+[[ -f $v2/shared/p/package ]] || fail "shared package was removed"
+if [[ -n $(find "$v2/shared/o" -mindepth 1 -maxdepth 1 -type d -print -quit) ]]; then
+	fail "shared outputs survived the reset"
+fi
+if [[ -n $(find "$v2/tools" -type f -print -quit) ]]; then
+	fail "tool contents survived the reset"
+fi
+if [[ -n $(find "$v2/.trash" -mindepth 1 -print -quit) ]]; then
+	fail "reset trash was not recovered"
+fi
+snapshot "$tmp/dry-v1.after" "$v1"
+snapshot "$tmp/dry-legacy.after" "$legacy"
+assert_same "$tmp/dry-v1.before" "$tmp/dry-v1.after"
+assert_same "$tmp/dry-legacy.before" "$tmp/dry-legacy.after"
+grep -q 'global: reset outputs and tool layers' "$tmp/final-gc.log" ||
+	fail "real reset was not reported"
+
+# A new tool id starts cold. The first build misses; the second one hits.
 (
 	cd "$tmp/after-project"
 	SHED_ZIG="$cold_zig" "$NEW_SHED" zig build --summary all
 ) >"$tmp/after-first.log" 2>&1
 if grep -q cached "$tmp/after-first.log"; then
-	fail "post-eviction build reported a cache hit"
+	fail "post-reset build reported a cache hit"
 fi
 if [[ -n $(find "$v2/tools" -type f -name "$sentinel" -print -quit) ]]; then
 	fail "a new tool id restored the legacy manifest"
@@ -279,7 +277,7 @@ grep -q fixture-ok "$tmp/fixture.log" || fail "fresh binary did not run"
 grep -q cached "$tmp/after-second.log" || fail "rebuild did not report a cache hit"
 snapshot "$tmp/final-v1.after" "$v1"
 snapshot "$tmp/final-legacy.after" "$legacy"
-assert_same "$tmp/final-v1.before" "$tmp/final-v1.after"
-assert_same "$tmp/final-legacy.before" "$tmp/final-legacy.after"
+assert_same "$tmp/dry-v1.before" "$tmp/final-v1.after"
+assert_same "$tmp/dry-legacy.before" "$tmp/final-legacy.after"
 
 echo "global retention regression passed"
