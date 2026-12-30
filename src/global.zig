@@ -69,12 +69,7 @@ const reflink_ioctl: u32 = 0x40049409;
 pub const stale_run_ns: i64 = 24 * 60 * 60 * 1_000_000_000;
 pub const generation_lease_name = ".generation.lock";
 pub const run_lease_name = "lease.lock";
-pub const run_tool_id_name = "tool_id";
-pub const retention_marker_name = ".no-legacy-seed";
 const run_temp_prefix = ".tmp-";
-const coordination_name = ".coordination";
-const leases_name = ".leases";
-const shared_lease_name = "shared.lock";
 const seed_marker_name = ".seeded";
 
 const CloneResult = enum { cloned, unsupported };
@@ -112,9 +107,6 @@ pub const Paths = struct {
     tools: []const u8,
     runs: []const u8,
     generation_lease: []const u8,
-    coordination: []const u8,
-    leases: []const u8,
-    leases_tools: []const u8,
     view: []const u8,
 };
 
@@ -126,9 +118,6 @@ pub fn paths(alloc: Allocator, store: *const Store) !Paths {
     const tools = try Io.Dir.path.join(alloc, &.{ root, "tools" });
     const runs = try Io.Dir.path.join(alloc, &.{ root, "runs" });
     const generation_lease = try Io.Dir.path.join(alloc, &.{ root, generation_lease_name });
-    const coordination = try Io.Dir.path.join(alloc, &.{ root, coordination_name });
-    const leases = try Io.Dir.path.join(alloc, &.{ root, leases_name });
-    const leases_tools = try Io.Dir.path.join(alloc, &.{ leases, "tools" });
     const view = try Io.Dir.path.join(alloc, &.{ root, "view" });
     return .{
         .root = root,
@@ -138,9 +127,6 @@ pub fn paths(alloc: Allocator, store: *const Store) !Paths {
         .tools = tools,
         .runs = runs,
         .generation_lease = generation_lease,
-        .coordination = coordination,
-        .leases = leases,
-        .leases_tools = leases_tools,
         .view = view,
     };
 }
@@ -285,83 +271,6 @@ pub fn tryAcquireGenerationLease(alloc: Allocator, store: *Store) !?Store.Lease 
         return null;
     }
     return .{ .file = file, .io = store.io };
-}
-
-fn openCoordination(alloc: Allocator, store: *Store, lock: Io.File.Lock) !Io.File {
-    const p = try paths(alloc, store);
-    const cwd = Io.Dir.cwd();
-    try cwd.createDirPath(store.io, p.runs);
-    try cwd.createDirPath(store.io, p.leases_tools);
-    return cwd.createFile(store.io, p.coordination, .{
-        .read = true,
-        .truncate = false,
-        .lock = lock,
-    });
-}
-
-/// Exclude run setup while the caller checks a layer lease and renames that
-/// layer. Release the returned file with `Store.unlockFile`.
-pub fn lockCoordination(alloc: Allocator, store: *Store) !Io.File {
-    return openCoordination(alloc, store, .exclusive);
-}
-
-fn tryAcquireLayerLease(store: *Store, path: []const u8) !?Store.Lease {
-    const file = try Io.Dir.cwd().createFile(store.io, path, .{
-        .read = true,
-        .truncate = false,
-    });
-    errdefer file.close(store.io);
-    const locked = try file.tryLock(store.io, .exclusive);
-    if (!locked) {
-        file.close(store.io);
-        return null;
-    }
-    return .{ .file = file, .io = store.io };
-}
-
-/// Check the shared lower layer without waiting. The caller holds the global
-/// coordination lock through this check and any rename that follows it.
-pub fn tryAcquireSharedLayerLease(alloc: Allocator, store: *Store) !?Store.Lease {
-    const p = try paths(alloc, store);
-    const path = try Io.Dir.path.join(alloc, &.{ p.leases, shared_lease_name });
-    return tryAcquireLayerLease(store, path);
-}
-
-fn toolLayerLeasePath(alloc: Allocator, p: Paths, tool_id: []const u8) ![]const u8 {
-    if (!validToolId(tool_id)) return error.InvalidToolId;
-    const name = try alloc.print("{s}.lock", .{tool_id});
-    return Io.Dir.path.join(alloc, &.{ p.leases_tools, name });
-}
-
-/// Check one tool lower layer without waiting. The caller holds the global
-/// coordination lock through this check and any rename that follows it.
-pub fn tryAcquireToolLayerLease(
-    alloc: Allocator,
-    store: *Store,
-    tool_id: []const u8,
-) !?Store.Lease {
-    const p = try paths(alloc, store);
-    const path = try toolLayerLeasePath(alloc, p, tool_id);
-    return tryAcquireLayerLease(store, path);
-}
-
-/// Read and validate the tool id published with a run. Invalid or unreadable
-/// metadata is an error, so retention can fail closed instead of guessing.
-pub fn readRunToolId(alloc: Allocator, io: Io, run_dir: []const u8) ![]const u8 {
-    const path = try Io.Dir.path.join(alloc, &.{ run_dir, run_tool_id_name });
-    const id = try Io.Dir.cwd().readFileAlloc(io, path, alloc, .limited(65));
-    if (!validToolId(id)) return error.InvalidRunToolId;
-    return id;
-}
-
-fn validToolId(id: []const u8) bool {
-    if (id.len != 64) return false;
-    for (id) |char| {
-        if (ascii.isDigit(char)) continue;
-        if (char >= 'a' and char <= 'f') continue;
-        return false;
-    }
-    return true;
 }
 
 /// Try to exclude a running process from its published run directory. A
@@ -1184,8 +1093,7 @@ fn writeRel(alloc: Allocator, io: Io, base: []const u8, rel: []const u8, data: [
     try Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = data });
 }
 
-fn writeRunMetadata(alloc: Allocator, io: Io, run_dir: []const u8, tool_id: []const u8) !void {
-    try writeRel(alloc, io, run_dir, run_tool_id_name, tool_id);
+fn writeRunLease(alloc: Allocator, io: Io, run_dir: []const u8) !void {
     try writeRel(alloc, io, run_dir, run_lease_name, "");
 }
 
@@ -1724,19 +1632,18 @@ test "stale runs are removed and mode-000 work dirs are cleaned" {
     const p = try paths(alloc, &store);
     try Io.Dir.cwd().createDirPath(io, p.runs);
 
-    const tool_id = try Store.keyFor(alloc, "/zig/bin/zig");
     const old_run = try Io.Dir.path.join(alloc, &.{ p.runs, "oldrun" });
     const old_work = try Io.Dir.path.join(alloc, &.{ old_run, "work" });
     const old_nested = try Io.Dir.path.join(alloc, &.{ old_work, "work" });
     try Io.Dir.cwd().createDirPath(io, old_nested);
     try Io.Dir.cwd().setFilePermissions(io, old_nested, .fromMode(0o000), .{});
-    try writeRunMetadata(alloc, io, old_run, tool_id);
+    try writeRunLease(alloc, io, old_run);
     const young_run = try Io.Dir.path.join(alloc, &.{ p.runs, "youngrun" });
     const young_work = try Io.Dir.path.join(alloc, &.{ young_run, "work" });
     const young_nested = try Io.Dir.path.join(alloc, &.{ young_work, "work" });
     try Io.Dir.cwd().createDirPath(io, young_nested);
     try Io.Dir.cwd().setFilePermissions(io, young_nested, .fromMode(0o000), .{});
-    try writeRunMetadata(alloc, io, young_run, tool_id);
+    try writeRunLease(alloc, io, young_run);
     const legacy_run = try Io.Dir.path.join(alloc, &.{ p.runs, "legacyrun" });
     try Io.Dir.cwd().createDirPath(io, legacy_run);
 
@@ -1820,14 +1727,13 @@ fn makeAbandonedRun(
     alloc: Allocator,
     io: Io,
     p: Paths,
-    tool_id: []const u8,
     old_time: i64,
 ) ![]const u8 {
     const run_dir = try Io.Dir.path.join(alloc, &.{ p.runs, "abandoned" });
     const nested = try Io.Dir.path.join(alloc, &.{ run_dir, "work", "work" });
     try Io.Dir.cwd().createDirPath(io, nested);
     try Io.Dir.cwd().setFilePermissions(io, nested, .fromMode(0o000), .{});
-    try writeRunMetadata(alloc, io, run_dir, tool_id);
+    try writeRunLease(alloc, io, run_dir);
     try setRunTimestamp(io, run_dir, old_time);
     return run_dir;
 }
@@ -1871,7 +1777,7 @@ test "global run leases skip a live old run and release cleanly" {
     const tool_id = try Store.keyFor(alloc, "/zig/bin/zig");
     const old_time: i64 = 1_000_000_000_000_000_000;
     const now = old_time + stale_run_ns + 1;
-    const abandoned = try makeAbandonedRun(alloc, io, p, tool_id, old_time);
+    const abandoned = try makeAbandonedRun(alloc, io, p, old_time);
     const legacy = try Io.Dir.path.join(alloc, &.{ p.runs, "legacy" });
     try Io.Dir.cwd().createDirPath(io, legacy);
     try setRunTimestamp(io, legacy, old_time);
