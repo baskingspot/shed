@@ -65,8 +65,9 @@ const gc_help =
     \\
     \\Remove managed checkout caches whose checkout is gone, idle past the
     \\window, or over the size budget, oldest first. Then prune unreferenced
-    \\store blobs. With a global budget, remove oldest outputs and tool layers
-    \\under global/v2 over that budget.
+    \\store blobs. With a global budget, reset global outputs and tool layers
+    \\in one step when their apparent size exceeds the budget and no build is
+    \\using them. Packages, runs, and the store are excluded.
     \\
     \\Options:
     \\  -n, --dry-run              Report what would be removed
@@ -83,9 +84,10 @@ const gc_help =
 const status_help =
     \\Usage: shed status
     \\
-    \\Show worktree cache usage against the budget, apparent global/v2 layer
-    \\and store sizes, legacy global/v1 presence, the cache root, and one row
-    \\per managed checkout cache. States are live, idle (past the idle window),
+    \\Show worktree cache usage against the budget, apparent global layer and
+    \\store sizes, the cache root, and one row per managed checkout cache.
+    \\When SHED_GLOBAL_MAX_SIZE is set, also show global output and tool-layer
+    \\use against that budget. States are live, idle (past the idle window),
     \\in use (a build holds its lease), gone (the checkout is missing), and no
     \\record.
     \\
@@ -123,7 +125,7 @@ const zig_help =
     \\Run zig with ZIG_LOCAL_CACHE_DIR set to this checkout's managed cache.
     \\Arguments go to the real zig binary unchanged. When this binary is linked
     \\as `zig`, the same wrapper runs directly. On Linux the global cache uses a
-    \\private overlay under $SHED_CACHE_DIR/global/v2.
+    \\private per-build overlay.
     \\
     \\Environment:
     \\  SHED_ZIG       Real zig binary when PATH holds the shed shim
@@ -203,12 +205,6 @@ fn writeTopError(stderr: *Io.Writer, err: anyerror) !void {
         ),
         error.ZigNotFound => try stderr.writeAll(
             "shed: cannot find zig; set SHED_ZIG or put zig on PATH\n",
-        ),
-        error.UnrecognizedGlobalLayout => try stderr.writeAll(
-            "shed: global/v2 layout is not recognized; inspect $SHED_CACHE_DIR/global/v2\n",
-        ),
-        error.IncompleteGlobalAccounting => try stderr.writeAll(
-            "shed: global/v2 size accounting was incomplete; retry when no build is running\n",
         ),
         else => try stderr.print("shed: {t}\n", .{err}),
     }
@@ -414,37 +410,26 @@ fn runGc(ctx: Context, rest: []const []const u8, stdout: *Io.Writer, stderr: *Io
         );
     }
 
-    const global_limit: usize = 20;
-    var global_shown: usize = 0;
-    var global_omitted: usize = 0;
-    var global_omitted_bytes: u64 = 0;
-    for (stats.global.removals) |entry| {
-        if (global_shown < global_limit) {
-            const target = try globalTarget(ctx.alloc, entry.kind, entry.id);
-            try writeCandidate(stdout, verb, entry.bytes, target, "global over budget");
-            global_shown += 1;
-        } else {
-            global_omitted += 1;
-            global_omitted_bytes +|= entry.bytes;
-        }
+    try writeGlobalResult(stdout, opts.global_max_size, stats.global, opts.dry_run);
+
+    if (stats.stale_runs > 0) {
+        var size_buf: [32]u8 = undefined;
+        const size_text = try formatSize(&size_buf, stats.stale_run_bytes);
+        try stdout.print("stale runs: {s} {d} run{s}, {s} apparent\n", .{
+            if (opts.dry_run) "would remove" else "removed",
+            stats.stale_runs,
+            if (stats.stale_runs == 1) "" else "s",
+            size_text,
+        });
     }
-    for (stats.global.protected) |entry| {
-        if (global_shown < global_limit) {
-            const target = try globalTarget(ctx.alloc, entry.kind, entry.id);
-            try writeCandidate(stdout, "kept", entry.bytes, target, "in use");
-            global_shown += 1;
-        } else {
-            global_omitted += 1;
-            global_omitted_bytes +|= entry.bytes;
-        }
-    }
-    if (global_omitted > 0) {
-        var omitted_buf: [32]u8 = undefined;
-        const omitted_size = try formatSize(&omitted_buf, global_omitted_bytes);
-        try stdout.print("... and {d} more global candidate{s}, {s} apparent\n", .{
-            global_omitted,
-            if (global_omitted == 1) "" else "s",
-            omitted_size,
+    if (stats.trash_entries > 0) {
+        var size_buf: [32]u8 = undefined;
+        const size_text = try formatSize(&size_buf, stats.trash_bytes);
+        try stdout.print("trash: {s} {d} entr{s}, {s} apparent\n", .{
+            if (opts.dry_run) "would recover" else "recovered",
+            stats.trash_entries,
+            if (stats.trash_entries == 1) "y" else "ies",
+            size_text,
         });
     }
 
@@ -474,28 +459,6 @@ fn runGc(ctx: Context, rest: []const []const u8, stdout: *Io.Writer, stderr: *Io
             },
         );
     }
-    if (stats.global.candidates > 0) {
-        var removed_buf: [32]u8 = undefined;
-        var removed_bytes: u64 = 0;
-        for (stats.global.removals) |entry| removed_bytes +|= entry.bytes;
-        const removed_size = try formatSize(&removed_buf, removed_bytes);
-        var remain_buf: [32]u8 = undefined;
-        const remain_size = try formatSize(&remain_buf, stats.global.remaining_bytes);
-        try stdout.print("global: {s} {d} entr{s}, {s} apparent; kept {s} apparent", .{
-            verb,
-            stats.global.removals.len,
-            if (stats.global.removals.len == 1) "y" else "ies",
-            removed_size,
-            remain_size,
-        });
-        if (stats.global.protected.len > 0) {
-            try stdout.print("; skipped {d} layer{s} in use", .{
-                stats.global.protected.len,
-                if (stats.global.protected.len == 1) "" else "s",
-            });
-        }
-        try stdout.writeByte('\n');
-    }
     if (stats.busy > 0) {
         try stdout.print("skipped {d} cache{s} in use\n", .{
             stats.busy,
@@ -516,6 +479,59 @@ fn runGc(ctx: Context, rest: []const []const u8, stdout: *Io.Writer, stderr: *Io
     return 0;
 }
 
+fn writeGlobalResult(
+    out: *Io.Writer,
+    budget: u64,
+    global: gc.GlobalStats,
+    dry_run: bool,
+) !void {
+    var used_buf: [32]u8 = undefined;
+    const used_text = try formatSize(&used_buf, global.bytes);
+    var budget_buf: [32]u8 = undefined;
+    const budget_text = try formatSize(&budget_buf, budget);
+    switch (global.state) {
+        .disabled => {},
+        .kept => try out.print("global: {s} of {s} apparent\n", .{
+            used_text,
+            budget_text,
+        }),
+        .would_reset => try out.print(
+            "global: would reset outputs and tool layers, {s} of {s} apparent\n",
+            .{ used_text, budget_text },
+        ),
+        .reset => try out.print(
+            "global: reset outputs and tool layers, {s} of {s} apparent\n",
+            .{ used_text, budget_text },
+        ),
+        .busy => {
+            const reason = if (global.reason.len > 0) global.reason else "a build is running";
+            try out.print("global: {s} of {s} apparent, not collected: {s}\n", .{
+                used_text,
+                budget_text,
+                reason,
+            });
+        },
+        .failed => {
+            const reason = if (global.reason.len > 0) global.reason else "global collection failed";
+            try out.print("global: {s} of {s} apparent, not collected: {s}\n", .{
+                used_text,
+                budget_text,
+                reason,
+            });
+        },
+    }
+    if (global.trash_entries > 0) {
+        var trash_buf: [32]u8 = undefined;
+        const trash_text = try formatSize(&trash_buf, global.trash_bytes);
+        try out.print("global trash: {s} {d} entr{s}, {s} apparent\n", .{
+            if (dry_run) "would recover" else "recovered",
+            global.trash_entries,
+            if (global.trash_entries == 1) "y" else "ies",
+            trash_text,
+        });
+    }
+}
+
 fn writeCandidate(
     out: *Io.Writer,
     verb: []const u8,
@@ -533,14 +549,6 @@ fn writeCandidate(
     });
 }
 
-fn globalTarget(alloc: Allocator, kind: gc.GlobalKind, id: []const u8) ![]const u8 {
-    const label = switch (kind) {
-        .shared_output => "global output",
-        .tool_layer => "tool layer",
-    };
-    return alloc.print("{s} {s}", .{ label, id });
-}
-
 fn writeBudgetScope(out: *Io.Writer, max_size: u64, global_max_size: u64) !void {
     if (max_size == 0) {
         try out.writeAll("budget: disabled; worktree caches only\n");
@@ -549,9 +557,7 @@ fn writeBudgetScope(out: *Io.Writer, max_size: u64, global_max_size: u64) !void 
         const size_text = try formatSize(&size_buf, max_size);
         try out.print("budget: {s} worktree caches\n", .{size_text});
     }
-    if (global_max_size == 0) {
-        try out.writeAll("global budget: disabled; packages, runs and store excluded\n");
-    } else {
+    if (global_max_size > 0) {
         var size_buf: [32]u8 = undefined;
         const size_text = try formatSize(&size_buf, global_max_size);
         try out.print(
@@ -754,7 +760,7 @@ fn runStatus(ctx: Context, rest: []const []const u8, stdout: *Io.Writer, stderr:
     }
     if (status_incomplete) try stdout.writeAll(" (incomplete)");
     try stdout.writeByte('\n');
-    try writeSpaceSummary(ctx, &store, stdout);
+    try writeSpaceSummary(ctx, &store, stdout, policy.global_max_size);
     try ctx.palette.paint(stdout, .bold, "root:");
     try stdout.print(" {s}\n", .{store.root});
 
@@ -848,10 +854,16 @@ fn writeLeft(
     try writeSpaces(writer, width -| text.len);
 }
 
-fn writeSpaceSummary(ctx: Context, store: *const Store, out: *Io.Writer) !void {
+fn writeSpaceSummary(
+    ctx: Context,
+    store: *const Store,
+    out: *Io.Writer,
+    global_max_size: u64,
+) !void {
     const alloc = ctx.alloc;
     const p = try global.paths(alloc, store);
     const shared = try tree.statusSize(alloc, ctx.io, p.shared);
+    const shared_o = try tree.statusSize(alloc, ctx.io, p.shared_o);
     const tools = try tree.statusSize(alloc, ctx.io, p.tools);
     const runs = try tree.statusSize(alloc, ctx.io, p.runs);
     const store_dir = try store.storeDir(alloc);
@@ -862,23 +874,30 @@ fn writeSpaceSummary(ctx: Context, store: *const Store, out: *Io.Writer) !void {
     var tools_buf: [32]u8 = undefined;
     var runs_buf: [32]u8 = undefined;
     var store_buf: [32]u8 = undefined;
-    try ctx.palette.paint(out, .bold, "global/v2 apparent:");
+    try ctx.palette.paint(out, .bold, "global apparent:");
     try out.print(" shared {s}, tools {s}, runs {s}{s}\n", .{
         try formatSize(&shared_buf, shared.bytes),
         try formatSize(&tools_buf, tools.bytes),
         try formatSize(&runs_buf, runs.bytes),
         if (global_incomplete) " (incomplete)" else "",
     });
+    if (global_max_size > 0) {
+        var used_buf: [32]u8 = undefined;
+        const used_text = try formatSize(&used_buf, shared_o.bytes +| tools.bytes);
+        var budget_buf: [32]u8 = undefined;
+        const budget_text = try formatSize(&budget_buf, global_max_size);
+        try ctx.palette.paint(out, .bold, "global:");
+        try out.print(" {s} of {s} apparent{s}\n", .{
+            used_text,
+            budget_text,
+            if (!shared_o.complete or !tools.complete) " (incomplete)" else "",
+        });
+    }
     try ctx.palette.paint(out, .bold, "store apparent:");
     try out.print(" {s}{s}\n", .{
         try formatSize(&store_buf, store_bytes.bytes),
         if (store_bytes.complete) "" else " (incomplete)",
     });
-    const legacy = try Io.Dir.path.join(alloc, &.{ store.root, "global", "v1" });
-    if (tree.exists(ctx.io, legacy)) {
-        try ctx.palette.paint(out, .bold, "legacy global/v1:");
-        try out.writeAll(" present (outside gc)\n");
-    }
 }
 
 fn formatSize(buf: *[32]u8, bytes: u64) ![]const u8 {
@@ -1085,24 +1104,6 @@ test "gc errors quote the option and point at gc help" {
     );
 }
 
-test "top-level errors explain global layout failures" {
-    var buf: [512]u8 = undefined;
-    var writer: Io.Writer = .fixed(&buf);
-    try writeTopError(&writer, error.UnrecognizedGlobalLayout);
-    try testing.expectStringStartsWith(
-        writer.buffered(),
-        "shed: global/v2 layout is not recognized; inspect $SHED_CACHE_DIR/global/v2\n",
-    );
-
-    var buf2: [512]u8 = undefined;
-    var writer2: Io.Writer = .fixed(&buf2);
-    try writeTopError(&writer2, error.IncompleteGlobalAccounting);
-    try testing.expectStringStartsWith(
-        writer2.buffered(),
-        "shed: global/v2 size accounting was incomplete; retry when no build is running\n",
-    );
-}
-
 test "gc --dry-run reports a gone checkout" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
@@ -1150,8 +1151,9 @@ test "gc --dry-run reports a gone checkout" {
     try testing.expect(std.mem.find(
         u8,
         out_writer.buffered(),
-        "global budget: disabled; packages, runs and store excluded\n",
-    ) != null);
+        "global budget:",
+    ) == null);
+    try testing.expect(std.mem.find(u8, out_writer.buffered(), "global: ") == null);
     try testing.expect(tree.exists(io, try store.entryDir(alloc, key)));
 }
 
@@ -1197,8 +1199,9 @@ test "status lists managed caches and apparent layer bytes" {
     try testing.expect(std.mem.find(
         u8,
         out_writer.buffered(),
-        "global/v2 apparent: shared 7 B, tools 5 B, runs 6 B\n",
+        "global apparent: shared 7 B, tools 5 B, runs 6 B\n",
     ) != null);
+    try testing.expect(std.mem.find(u8, out_writer.buffered(), "global: ") == null);
     try testing.expect(std.mem.find(
         u8,
         out_writer.buffered(),
@@ -1207,6 +1210,23 @@ test "status lists managed caches and apparent layer bytes" {
     try testing.expect(std.mem.find(u8, out_writer.buffered(), "root: ") != null);
     try testing.expect(std.mem.find(u8, out_writer.buffered(), store_root) != null);
     try testing.expect(std.mem.find(u8, out_writer.buffered(), "no managed caches") != null);
+
+    try env.put("SHED_GLOBAL_MAX_SIZE", "1G");
+    var budget_buf: [4096]u8 = undefined;
+    var budget_writer: Io.Writer = .fixed(&budget_buf);
+    const budget_code = try runCli(.{
+        .io = io,
+        .alloc = alloc,
+        .env = &env,
+        .cwd = root,
+        .self_exe = null,
+    }, "shed", &.{"status"}, &budget_writer, &err_writer);
+    try testing.expectEqual(@as(u8, 0), budget_code);
+    try testing.expect(std.mem.find(
+        u8,
+        budget_writer.buffered(),
+        "global: 8 B of 1 GiB apparent\n",
+    ) != null);
 }
 
 test "status puts state before checkout and distinguishes idle from in use" {
@@ -1322,40 +1342,60 @@ test "status puts state before checkout and distinguishes idle from in use" {
     try testing.expect(std.mem.find(u8, tty_writer.buffered(), "\x1b[") != null);
 }
 
-test "status reports legacy global/v1 presence without collecting it" {
-    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
-    defer arena_state.deinit();
-    const alloc = arena_state.allocator();
-    const io = testing.io;
+test "global result lines report aggregate state and reason" {
+    var buf: [512]u8 = undefined;
+    var writer: Io.Writer = .fixed(&buf);
+    try writeGlobalResult(&writer, 0, .{ .state = .disabled }, false);
+    try testing.expectEqual(@as(usize, 0), writer.buffered().len);
 
-    var tmp = testing.tmpDir(.{});
-    defer tmp.cleanup();
-    const root = try tmp.dir.realPathFileAlloc(io, ".", alloc);
-    const store_root = try Io.Dir.path.join(alloc, &.{ root, "shed" });
-    var env: EnvironMap = .init(alloc);
-    try env.put("SHED_CACHE_DIR", store_root);
-    try env.put("SHED_NO_GC", "1");
+    var kept_buf: [512]u8 = undefined;
+    var kept: Io.Writer = .fixed(&kept_buf);
+    try writeGlobalResult(&kept, 40 * 1024 * 1024 * 1024, .{
+        .state = .kept,
+        .bytes = 31 * 1024 * 1024 * 1024,
+    }, false);
+    try testing.expectEqualStrings("global: 31 GiB of 40 GiB apparent\n", kept.buffered());
 
-    var store: Store = .init(alloc, io, store_root);
-    try store.ensure();
-    try writeTestFile(alloc, io, store_root, "global/v1/shared/o/legacy", "old-bytes");
+    var busy_buf: [512]u8 = undefined;
+    var busy: Io.Writer = .fixed(&busy_buf);
+    try writeGlobalResult(&busy, 40 * 1024 * 1024 * 1024, .{
+        .state = .busy,
+        .bytes = 74 * 1024 * 1024 * 1024,
+        .reason = "a build is running",
+    }, true);
+    try testing.expectEqualStrings(
+        "global: 74 GiB of 40 GiB apparent, not collected: a build is running\n",
+        busy.buffered(),
+    );
 
-    var out_buf: [4096]u8 = undefined;
-    var out_writer: Io.Writer = .fixed(&out_buf);
-    var err_buf: [1024]u8 = undefined;
-    var err_writer: Io.Writer = .fixed(&err_buf);
-    const code = try runCli(.{
-        .io = io,
-        .alloc = alloc,
-        .env = &env,
-        .cwd = root,
-        .self_exe = null,
-    }, "shed", &.{"status"}, &out_writer, &err_writer);
-    try testing.expectEqual(@as(u8, 0), code);
+    var reset_buf: [512]u8 = undefined;
+    var reset: Io.Writer = .fixed(&reset_buf);
+    try writeGlobalResult(&reset, 40 * 1024 * 1024 * 1024, .{
+        .state = .would_reset,
+        .bytes = 74 * 1024 * 1024 * 1024,
+        .trash_entries = 2,
+        .trash_bytes = 1024,
+    }, true);
+    try testing.expectEqualStrings(
+        "global: would reset outputs and tool layers, 74 GiB of 40 GiB apparent\n" ++
+            "global trash: would recover 2 entries, 1 KiB apparent\n",
+        reset.buffered(),
+    );
+}
+
+test "global budget line is hidden when collection budget is off" {
+    var off_buf: [256]u8 = undefined;
+    var off: Io.Writer = .fixed(&off_buf);
+    try writeBudgetScope(&off, 20 * 1024 * 1024 * 1024, 0);
+    try testing.expectEqualStrings("budget: 20 GiB worktree caches\n", off.buffered());
+
+    var on_buf: [512]u8 = undefined;
+    var on: Io.Writer = .fixed(&on_buf);
+    try writeBudgetScope(&on, 20 * 1024 * 1024 * 1024, 40 * 1024 * 1024 * 1024);
     try testing.expect(std.mem.find(
         u8,
-        out_writer.buffered(),
-        "legacy global/v1: present (outside gc)\n",
+        on.buffered(),
+        "global budget: 40 GiB outputs and tool layers; packages, runs and store excluded\n",
     ) != null);
 }
 

@@ -45,11 +45,13 @@ last build is older than 14 days, or when the worktree total passes 20 GiB,
 oldest first. A build holds a shared lease on its cache for its lifetime.
 Collection takes the lease exclusive without waiting, skips a busy cache, and
 holds a sweep lock so only one collector runs at a time. With
-`--global-max-size` or `SHED_GLOBAL_MAX_SIZE` set, collection also evicts the
-oldest shared global outputs and tool layers over that budget. Sizes in
-`gc` output are apparent bytes: reflinks and hardlinks can share space, so the
-output never claims a removable byte count as freed space. Automatic collection
-during wrapped builds is silent on success.
+`--global-max-size` or `SHED_GLOBAL_MAX_SIZE` set, collection resets shared
+global outputs and tool layers in one step when their apparent size exceeds
+the budget and no build is using them. The global budget is disabled by
+default. Sizes in `gc` output are apparent bytes: reflinks and hardlinks can
+share space, so the output never claims a removable byte count as freed space.
+`gc` reports stale runs, recovered trash, and store pruning in both dry-run and
+real runs. Automatic collection during wrapped builds is silent on success.
 
 `shed dedupe` hashes files under `o/` that share a size with another file and
 hardlinks identical contents through `store/v1`. A digest directory name does
@@ -108,7 +110,6 @@ $SHED_CACHE_DIR/
   worktrees/v1/<checkout digest>/lease.lock    shared by builds, exclusive for collection
   worktrees/v1/.coordination                    gate between lease acquisition and removal
   worktrees/v1/.trash/                          caches renamed aside before deletion
-  global/v1/                                    legacy overlay, left untouched and outside GC
   global/v2/shared/{o,p}/                       shared global-cache outputs and packages
   global/v2/tools/<id>/{h,z,b}/                 global manifests, ZIR, and builtins per zig binary
   global/v2/runs/<random>/{upper,work}/         overlay upper layer for one build
@@ -119,7 +120,7 @@ $SHED_CACHE_DIR/
 
 ## Limits
 
-- The worktree budget counts only worktree caches under `SHED_CACHE_DIR`. The optional global budget counts shared global outputs and tool layers under `global/v2`; packages, runs, and `store/v1` are excluded. `shed gc` never migrates, traverses, or deletes the legacy `global/v1` overlay; `shed status` reports that it is present and outside GC. Unreferenced store blobs are pruned. The legacy Zig global cache and package directory stay untouched. `shed status` reports apparent layer sizes even with no worktree caches. Seeding never falls back to a byte copy when reflink is unsupported; the shared and tool layers start with a valid empty layout instead. The overlay needs Linux user namespaces and overlayfs with `userxattr`; on other systems, or when mounting fails, shed warns and falls back to the shared global cache. An explicit `ZIG_GLOBAL_CACHE_DIR` outside `~/.cache/zig` is left alone. `shed gc` removes overlay run directories older than a day.
+- The worktree budget counts only worktree caches under `SHED_CACHE_DIR`. The optional global budget covers shared global outputs and tool layers under `global/v2`; packages, runs, and `store/v1` are excluded. When over that budget and quiescent, `shed gc` resets those layers in one step; a busy build leaves them untouched. Unreferenced store blobs are pruned. The legacy Zig global cache and package directory stay untouched. `shed status` reports apparent layer sizes even with no worktree caches. Seeding never falls back to a byte copy when reflink is unsupported; the shared and tool layers start with a valid empty layout instead. The overlay needs Linux user namespaces and overlayfs with `userxattr`; on other systems, or when mounting fails, shed warns and falls back to the shared global cache. An explicit `ZIG_GLOBAL_CACHE_DIR` outside `~/.cache/zig` is left alone. `shed gc` removes overlay run directories older than a day.
 - Whole-cache compilations replace `o/<digest>` by rename and never write inside it, so hardlinking those outputs is safe. `-fincremental` writes outputs in place; shed detects the flag, copies this cache's linked outputs apart, and marks the cache non-shareable. A `build.zig` that sets `compile.incremental = true` is invisible to the wrapper; do not share such a cache.
 - ZIR files under `z/` are never copied or linked. Zig rewrites them in place and records the source inode and mtime, so they never transfer between checkouts.
 - Linux and macOS are supported. The flake and release build those two systems.
