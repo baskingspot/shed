@@ -606,8 +606,7 @@ fn promoteWithOptions(
         p.shared_p,
         options,
     );
-    // z/ is deliberately never promoted: ZIR is rewritten in place and its
-    // header records source metadata from the private view.
+    // z/ is deliberately never promoted: every v2 run starts with an empty z/.
 }
 
 fn promoteManifests(

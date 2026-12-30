@@ -163,6 +163,26 @@ Measured on the host on 2026-12-28 (Zig 0.17.1, aarch64-linux, btrfs):
   both exited. A warm rebuild took 2.0s with the compile step cached.
   `docs/slop/design.md` numbers are from runs on 2026-12-28.
 
+## Rebuild timing on 2026-12-30
+
+The host was launchpad (aarch64-linux, NixOS). The old binary used ReleaseSafe
+from the Nix hook. The current binary used the default Debug mode. The
+comparison therefore does not isolate ZIR cost.
+
+A prewarmed plain Zig control had 728 `z/` files. Old shed had 728. Current
+shed had 0. Ten interleaved one-line edits produced these medians:
+
+| Variant | Median |
+| --- | ---: |
+| Plain Zig | 1692.1 ms |
+| Old shed | 1766.7 ms |
+| Current shed | 1817.0 ms |
+
+CPython's subprocess wait loop caps sleep at 50 ms. The samples cluster at
+that interval. Current was slower than old in 8 of 10 rounds and plain in 10
+of 10. The build modes and wait quantization make the comparison inconclusive.
+`z/` remains unpromoted.
+
 ## Limits kept in view
 
 - `-fincremental` writes files under `o/` in place. Seeing the flag, the
