@@ -51,6 +51,7 @@ pub const Request = struct {
 pub const Policy = struct {
     idle_days: u32 = Store.default_idle_days,
     max_size: u64 = Store.default_max_size,
+    global_max_size: u64 = Store.default_global_max_size,
     sweep_interval_ns: i64 = Store.default_sweep_interval_ns,
     auto_gc: bool = true,
 };
@@ -380,6 +381,13 @@ pub fn policyFromEnv(env: *const EnvironMap, out: *Io.Writer) Policy {
             warn(out, "shed: ignoring SHED_MAX_SIZE={s}\n", value);
         }
     }
+    if (env.get("SHED_GLOBAL_MAX_SIZE")) |value| {
+        if (units.parseSize(value)) |size| {
+            policy.global_max_size = size;
+        } else |_| {
+            warn(out, "shed: ignoring SHED_GLOBAL_MAX_SIZE={s}\n", value);
+        }
+    }
     if (env.get("SHED_GC_INTERVAL")) |value| {
         if (stdx.time.Duration.parse(value)) |duration| {
             const nanos: i96 = duration.toStd().nanoseconds;
@@ -413,23 +421,12 @@ fn maybeSweep(
     const sweep_lock = (store.tryAcquireSweepLock(alloc) catch return) orelse return;
     defer store.unlockFile(sweep_lock);
 
-    const stats = gc.collect(store, alloc, .{
+    _ = gc.collect(store, alloc, .{
         .idle_days = policy.idle_days,
         .max_size = policy.max_size,
+        .global_max_size = policy.global_max_size,
     }, now_ns) catch return;
     store.markSwept() catch |err| log.debug("sweep stamp was not written: {t}", .{err});
-    if (stats.removals.len == 0) return;
-
-    var size_buf: [64]u8 = undefined;
-    var size_writer: Io.Writer = .fixed(&size_buf);
-    units.writeSize(&size_writer, stats.removed_bytes) catch |err| {
-        log.debug("size format failed: {t}", .{err});
-    };
-    out.print("shed: removed {d} cache{s} ({s})\n", .{
-        stats.removals.len,
-        if (stats.removals.len == 1) "" else "s",
-        size_writer.buffered(),
-    }) catch |err| log.debug("sweep report failed: {t}", .{err});
 }
 
 fn repoId(alloc: Allocator, io: Io, root: []const u8) ?[]const u8 {
@@ -746,6 +743,47 @@ test "wrap passes through when --cache-dir is given" {
     try testing.expect(!tree.exists(io, store_root));
 }
 
+test "wrap passes through zig --help unchanged" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const alloc = arena_state.allocator();
+    const io = testing.io;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", alloc);
+    const project = try Io.Dir.path.join(alloc, &.{ root, "project" });
+    try writeBlankProject(alloc, io, project);
+    const fake_zig = try Io.Dir.path.join(alloc, &.{ root, "fake-zig" });
+    try writeFakeZig(io, fake_zig, 0);
+    const log_path = try Io.Dir.path.join(alloc, &.{ root, "zig.log" });
+    const store_root = try Io.Dir.path.join(alloc, &.{ root, "shed" });
+
+    var env = try testEnv(alloc);
+    try env.put("FAKE_ZIG_LOG", log_path);
+    var out_buf: [1024]u8 = undefined;
+    var out_writer: Io.Writer = .fixed(&out_buf);
+
+    const code = try run(.{
+        .io = io,
+        .alloc = alloc,
+        .env = &env,
+        .cwd = project,
+        .args = &.{"--help"},
+        .zig_exe = fake_zig,
+        .store_root = store_root,
+        .out = &out_writer,
+    });
+    try testing.expectEqual(@as(u8, 0), code);
+
+    const zig_log = try readLog(alloc, io, log_path);
+    try testing.expect(std.mem.find(u8, zig_log, "local=/parent/cache\n") != null);
+    try testing.expect(std.mem.find(u8, zig_log, "active=\n") != null);
+    try testing.expect(std.mem.find(u8, zig_log, "args=--help\n") != null);
+    try testing.expect(!tree.exists(io, store_root));
+}
+
 test "wrap runs zig init instead of passing through" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
@@ -949,7 +987,7 @@ test "wrap auto-collects once when the sweep is due" {
     });
     try testing.expectEqual(@as(u8, 0), code);
     try testing.expect(!tree.exists(io, try store.entryDir(alloc, gone_key)));
-    try testing.expect(std.mem.find(u8, out_writer.buffered(), "removed 1 cache") != null);
+    try testing.expectEqual(@as(usize, 0), out_writer.buffered().len);
     try testing.expect(store.sweepDue(alloc, Store.default_sweep_interval_ns, wallNs(io)) == false);
 }
 
@@ -1025,6 +1063,7 @@ test "policy reads the environment" {
     try env.put("SHED_NO_GC", "1");
     try env.put("SHED_IDLE_DAYS", "3");
     try env.put("SHED_MAX_SIZE", "5G");
+    try env.put("SHED_GLOBAL_MAX_SIZE", "2G");
     try env.put("SHED_GC_INTERVAL", "30m");
     var buf: [256]u8 = undefined;
     var out: Io.Writer = .fixed(&buf);
@@ -1032,6 +1071,7 @@ test "policy reads the environment" {
     try testing.expectEqual(false, policy.auto_gc);
     try testing.expectEqual(@as(u32, 3), policy.idle_days);
     try testing.expectEqual(@as(u64, 5 * 1024 * 1024 * 1024), policy.max_size);
+    try testing.expectEqual(@as(u64, 2 * 1024 * 1024 * 1024), policy.global_max_size);
     try testing.expectEqual(@as(i64, 30 * 60 * 1_000_000_000), policy.sweep_interval_ns);
     try testing.expectEqual(@as(usize, 0), out.buffered().len);
 }
@@ -1043,10 +1083,16 @@ test "policy ignores a bad value and keeps the rest" {
     var env: EnvironMap = .init(alloc);
     try env.put("SHED_IDLE_DAYS", "nope");
     try env.put("SHED_MAX_SIZE", "2G");
+    try env.put("SHED_GLOBAL_MAX_SIZE", "nope");
     var buf: [256]u8 = undefined;
     var out: Io.Writer = .fixed(&buf);
     const policy = policyFromEnv(&env, &out);
     try testing.expectEqual(Store.default_idle_days, policy.idle_days);
     try testing.expectEqual(@as(u64, 2 * 1024 * 1024 * 1024), policy.max_size);
     try testing.expectStringStartsWith(out.buffered(), "shed: ignoring SHED_IDLE_DAYS=nope");
+    try testing.expect(std.mem.find(
+        u8,
+        out.buffered(),
+        "shed: ignoring SHED_GLOBAL_MAX_SIZE=nope",
+    ) != null);
 }

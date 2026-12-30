@@ -41,15 +41,21 @@ Manifests are copied, never linked, and they are copied after outputs so an
 interrupted seed cannot leave a manifest naming an output that does not exist.
 
 `shed gc` removes a checkout cache when its checkout directory is gone, when its
-last build is older than 14 days, or when the managed total passes 20 GiB,
+last build is older than 14 days, or when the worktree total passes 20 GiB,
 oldest first. A build holds a shared lease on its cache for its lifetime.
 Collection takes the lease exclusive without waiting, skips a busy cache, and
-holds a sweep lock so only one collector runs at a time.
+holds a sweep lock so only one collector runs at a time. With
+`--global-max-size` or `SHED_GLOBAL_MAX_SIZE` set, collection also evicts the
+oldest shared global outputs and tool layers over that budget. Sizes in
+`gc` output are apparent bytes: reflinks and hardlinks can share space, so the
+output never claims a removable byte count as freed space. Automatic collection
+during wrapped builds is silent on success.
 
 `shed dedupe` hashes files under `o/` that share a size with another file and
 hardlinks identical contents through `store/v1`. A digest directory name does
 not prove equal bytes: the same `o/<digest>` in two checkouts can differ because
-debug information records the build path.
+debug information records the build path. Caches in use during dedupe are
+skipped and reported.
 
 `shed setup` links `$SHED_CACHE_DIR/bin/zig` to the shed executable and prints
 the `PATH` line. Invoked as `zig`, shed wraps every invocation. Baskingspot dev
@@ -67,19 +73,20 @@ zig build -Doptimize=ReleaseFast
 ## Commands
 
 ```text
-shed zig <args...>          Run zig with a managed per-checkout local cache
-shed gc [options]           Remove caches whose checkout is gone, idle, or over budget
-shed dedupe [options]       Hardlink identical outputs across caches
-shed status                 List managed caches and apparent layer sizes
-shed setup                  Install a zig shim and print PATH instructions
-shed version                Print the version
-shed help                   Show usage
+shed zig <args...>      Run zig with a managed per-checkout local cache
+shed status             Show the cache root, layers, and managed checkouts
+shed gc [options]       Remove caches whose checkout is gone, idle, or over budget
+shed dedupe [options]   Hardlink identical outputs across caches
+shed setup              Link the zig shim and print PATH instructions
+shed version            Print the version
+shed help [command]     Show this text, or help for one command
 ```
 
-`gc` accepts `-n`/`--dry-run`, `--idle-days DAYS`, and `--max-size SIZE`.
-`--max-size` and `SHED_MAX_SIZE` limit worktree caches only; `global/v1` and
-`store/v1` are reported by `status` but are not counted. `dedupe` accepts
-`-n`/`--dry-run`.
+`gc` accepts `-n`/`--dry-run`, `--idle-days DAYS`, `--max-size SIZE`, and
+`--global-max-size SIZE`. `--max-size` and `SHED_MAX_SIZE` limit worktree
+caches only. `--global-max-size` and `SHED_GLOBAL_MAX_SIZE` limit shared global
+outputs and tool layers, and default to disabled (`0`). `dedupe` accepts
+`-n`/`--dry-run`. `shed help <command>` prints the options for one command.
 
 ## Environment
 
@@ -88,6 +95,7 @@ shed help                   Show usage
 - `SHED_DISABLE=1` (or `true`) runs the real `zig` without the wrapper.
 - `SHED_NO_GC=1` disables automatic collection during builds.
 - `SHED_IDLE_DAYS` and `SHED_MAX_SIZE` set the idle window and worktree cache budget, defaulting to 14 and 20GiB.
+- `SHED_GLOBAL_MAX_SIZE` sets the global outputs and tool layers budget, defaulting to disabled (`0`).
 - `SHED_GC_INTERVAL` sets the minimum time between automatic sweeps, defaulting to 1h. Sizes take binary suffixes: `K`, `M`, `G`, `T`.
 - `SHED_GLOBAL_CACHE=off` disables the global cache overlay and uses the shared global cache directly.
 
@@ -110,7 +118,7 @@ $SHED_CACHE_DIR/
 
 ## Limits
 
-- Only worktree caches under `SHED_CACHE_DIR` are counted by the size budget and collected. The legacy Zig global cache and package directory stay untouched; the shared overlay layers under `global/v1` and the blobs under `store/v1` are not collected. `shed status` reports their apparent sizes even with no worktree caches. Seeding never falls back to a byte copy when reflink is unsupported; the shared and tool layers start with a valid empty layout instead. The overlay needs Linux user namespaces and overlayfs with `userxattr`; on other systems, or when mounting fails, shed warns and falls back to the shared global cache. An explicit `ZIG_GLOBAL_CACHE_DIR` outside `~/.cache/zig` is left alone. `shed gc` removes overlay run directories older than a day.
+- The worktree budget counts only worktree caches under `SHED_CACHE_DIR`. The optional global budget counts shared global outputs and tool layers under `global/v1`; packages, runs, and `store/v1` are excluded. Unreferenced store blobs are pruned. The legacy Zig global cache and package directory stay untouched. `shed status` reports apparent layer sizes even with no worktree caches. Seeding never falls back to a byte copy when reflink is unsupported; the shared and tool layers start with a valid empty layout instead. The overlay needs Linux user namespaces and overlayfs with `userxattr`; on other systems, or when mounting fails, shed warns and falls back to the shared global cache. An explicit `ZIG_GLOBAL_CACHE_DIR` outside `~/.cache/zig` is left alone. `shed gc` removes overlay run directories older than a day.
 - Whole-cache compilations replace `o/<digest>` by rename and never write inside it, so hardlinking those outputs is safe. `-fincremental` writes outputs in place; shed detects the flag, copies this cache's linked outputs apart, and marks the cache non-shareable. A `build.zig` that sets `compile.incremental = true` is invisible to the wrapper; do not share such a cache.
 - ZIR files under `z/` are never copied or linked. Zig rewrites them in place and records the source inode and mtime, so they never transfer between checkouts.
 - Linux and macOS are supported. The flake and release build those two systems.

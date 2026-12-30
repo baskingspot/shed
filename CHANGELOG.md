@@ -11,7 +11,12 @@ All notable changes to shed are recorded here. The format follows
 - `shed zig <args>` runs Zig, including `zig init`, with one local cache per checkout under `$SHED_CACHE_DIR`, holding a shared lease for the build. `SHED_DISABLE=1` (or `true`) runs the real Zig without the wrapper.
 - `shed setup` links `$SHED_CACHE_DIR/bin/zig` to shed so plain `zig` invocations run through the wrapper.
 - A new checkout seeds its cache from a sibling worktree of the same git repository, copying manifests and hardlinking `o/` outputs.
-- `shed gc` removes caches whose checkout is gone, idle past 14 days, or over the 20 GiB budget, and prunes unreferenced store blobs. `--max-size` and `SHED_MAX_SIZE` cover worktree caches only; `global/v1` and `store/v1` are excluded.
-- `shed dedupe` hardlinks identical `o/` files through `store/v1`.
-- `shed status` lists managed caches with size, last use, and whether a cache is in use. It also reports apparent bytes for `global/v1` shared, tools, runs, and `store/v1`, including when no worktree caches exist.
-- Automatic collection runs at most once per hour during wrapped builds; `SHED_NO_GC=1` turns it off.
+- `shed gc` removes caches whose checkout is gone, idle past 14 days, or over the 20 GiB budget, and prunes unreferenced store blobs. `--max-size` and `SHED_MAX_SIZE` cover worktree caches only; `global/v1` and `store/v1` are excluded. `--global-max-size SIZE` and `SHED_GLOBAL_MAX_SIZE` set an opt-in budget for shared global outputs and tool layers (default disabled); packages, runs, and the store are excluded. Output aligns columns, labels sizes as apparent, and never says bytes were freed.
+- `shed dedupe` hardlinks identical `o/` files through `store/v1` and reports caches skipped because a build holds their lease and pruned store blobs.
+- `shed status` leads with worktree count and budget use, reports apparent bytes for `global/v1` shared, tools, runs, and `store/v1`, and lists each cache with size, last use, state, and checkout path last. States include idle and in use. TTY output respects `NO_COLOR` and color environment settings; pipes stay plain.
+- Automatic collection runs at most once per hour during wrapped builds and is silent on success; `SHED_NO_GC=1` turns it off. Invalid configuration values still warn.
+- `shed help <command>` and per-command `--help` show command help. Unknown options quote the option and point at the command's help; the unknown-command error no longer dumps full usage.
+
+### Fixed
+
+- Deduplication and stale overlay cleanup skip live caches and runs, while released or interrupted builds leave them eligible for later collection.
