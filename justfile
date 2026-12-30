@@ -10,6 +10,12 @@ default:
 test:
     zig build test --summary all
 
+[doc("Real Zig global retention regression. Pass origin/main shed and real Zig binaries")]
+[group("test")]
+test-global-retention OLD_SHED REAL_ZIG:
+    zig build
+    NEW_SHED="$PWD/zig-out/bin/shed" OLD_SHED="{{ OLD_SHED }}" REAL_ZIG="{{ REAL_ZIG }}" bash test/global-retention.sh
+
 [doc("Build the Nix package in the sandbox with no network, and run it. A stale package-set hash fails here")]
 [group("test")]
 package:
@@ -37,6 +43,8 @@ lint:
     ziglint
     baskingspot-lint src
     ziglint fmt --check src build.zig
+    shellcheck test/*.sh
+    shfmt -d test
     nix fmt -- --ci
     oxfmt --check README.md AGENTS.md CHANGELOG.md .github
     actionlint
@@ -47,6 +55,7 @@ lint:
 [group("lint")]
 fmt:
     ziglint fmt src build.zig
+    shfmt -w test
     nix fmt
     oxfmt README.md AGENTS.md CHANGELOG.md .github
     just --fmt

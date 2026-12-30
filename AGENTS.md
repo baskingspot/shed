@@ -32,6 +32,7 @@ before you commit.
 - Gate commands on their exit codes, and claim only what you ran.
 - Format with `ziglint fmt` and lint with `ziglint`. `just fmt` and `just lint` run both, plus `baskingspot-lint src`.
 - Unit tests use a fake `zig` shell script so `just test` stays fast. Real Zig is checked by hand with a throwaway git repository and worktrees: build once, add a worktree, confirm the second build reports cached steps, then remove the worktree and run `shed gc --dry-run`. The measured results and cache-format facts live in `docs/slop/design.md`.
+- `test/global-retention.sh` is the real-Zig mixed v1/v2 regression. Run it with `just test-global-retention OLD_SHED REAL_ZIG`. It uses only a temporary cache.
 - Never delete files inside a Zig cache piecemeal. Collection removes the whole checkout cache because Zig's manifests do not store the output digest next to the manifest digest.
 - Manifests (`h/`) are copied, never hardlinked. Outputs (`o/`) may be hardlinked. ZIR (`z/`) is neither copied nor linked.
 - This repo's GitHub settings come from `baskingspot/.github`, with `just settings`. Do not change them by hand.

@@ -2,8 +2,8 @@
 //!
 //! Every tool manifest is invalidated before an output moves. Zig does not
 //! record an output digest beside its manifest, so retaining any manifest can
-//! turn an evicted output into a stale hit. Seed markers stay in place to keep
-//! a later build from restoring the evicted bytes from the legacy cache.
+//! turn an evicted output into a stale hit. Seed markers and a v2 retention
+//! tombstone prevent reseeding. Collection never traverses `global/v1`.
 
 const std = @import("std");
 const Io = std.Io;
@@ -96,8 +96,13 @@ pub fn collect(store: *Store, alloc: Allocator, opts: Options) !Stats {
 }
 
 fn collectWithHook(store: *Store, alloc: Allocator, opts: Options, hook: ?Hook) !Stats {
+    if (opts.max_size == 0) return .empty;
     const p = try global.paths(alloc, store);
     const trash_dir = try Io.Dir.path.join(alloc, &.{ p.root, trash_dir_name });
+    const retention_marker = try Io.Dir.path.join(
+        alloc,
+        &.{ p.root, global.retention_marker_name },
+    );
     var candidates: std.ArrayList(Candidate) = .empty;
     var stats: Stats = .empty;
     var moved = false;
@@ -110,8 +115,6 @@ fn collectWithHook(store: *Store, alloc: Allocator, opts: Options, hook: ?Hook) 
         defer {
             for (leases.items) |*lease| lease.release();
         }
-
-        if (!opts.dry_run) try cleanTrash(store, alloc, trash_dir);
 
         var safety = try validateRuns(store, alloc, p.runs);
         try scanToolLayers(store, alloc, p.tools, &candidates);
@@ -127,12 +130,20 @@ fn collectWithHook(store: *Store, alloc: Allocator, opts: Options, hook: ?Hook) 
                 &shared_available,
             );
         }
+        if (!opts.dry_run and safety == .clear) try cleanTrash(store, alloc, trash_dir);
         try plan(alloc, candidates.items, shared_available, safety, opts.max_size);
         stats = try summarize(alloc, candidates.items);
 
-        if (!opts.dry_run and stats.removals.len > 0) {
+        if (!opts.dry_run and safety == .clear and stats.removals.len > 0) {
             moved = true;
-            try executeRemovals(store, alloc, candidates.items, trash_dir, hook);
+            try executeRemovals(
+                store,
+                alloc,
+                candidates.items,
+                trash_dir,
+                retention_marker,
+                hook,
+            );
         }
     }
 
@@ -465,9 +476,11 @@ fn executeRemovals(
     alloc: Allocator,
     candidates: []const Candidate,
     trash_dir: []const u8,
+    retention_marker: []const u8,
     hook: ?Hook,
 ) !void {
     const io = store.io;
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = retention_marker, .data = "1\n" });
     try Io.Dir.cwd().createDirPath(io, trash_dir);
     for (candidates) |candidate| {
         if (candidate.action == .remove and candidate.entry.kind == .tool_layer) {
@@ -536,6 +549,7 @@ fn cleanTrash(store: *Store, alloc: Allocator, trash_dir: []const u8) !void {
 }
 
 const test_tool_a = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+const test_tool_b = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
 
 fn testStore(alloc: Allocator, io: Io, root: []const u8) !Store {
     var store: Store = .init(alloc, io, root);
@@ -582,6 +596,25 @@ fn interruptAfterTools(_: ?*anyopaque, _: Phase) anyerror!void {
     return error.InjectedInterruption;
 }
 
+test "a zero budget is disabled and changes nothing" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const alloc = arena_state.allocator();
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", alloc);
+    var store = try testStore(alloc, io, root);
+    const p = try testLayout(alloc, io, &store);
+    try makeOutput(alloc, io, p, "aa", "0123456789");
+
+    const stats = try collect(&store, alloc, .{ .max_size = 0 });
+    try testing.expectEqual(@as(usize, 0), stats.candidates);
+    try testing.expect(tree.exists(io, try Io.Dir.path.join(alloc, &.{ p.shared_o, "aa" })));
+    const marker = try Io.Dir.path.join(alloc, &.{ p.root, global.retention_marker_name });
+    try testing.expect(!tree.exists(io, marker));
+}
+
 test "dry run reports apparent candidates without deleting anything" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
@@ -605,6 +638,8 @@ test "dry run reports apparent candidates without deleting anything" {
     const manifest = try Io.Dir.path.join(alloc, &.{ p.tools, test_tool_a, "h", "manifest" });
     try testing.expect(tree.exists(io, manifest));
     try testing.expect(tree.exists(io, pending));
+    const marker = try Io.Dir.path.join(alloc, &.{ p.root, global.retention_marker_name });
+    try testing.expect(!tree.exists(io, marker));
 }
 
 test "output eviction invalidates tools first and recovers after interruption" {
@@ -631,6 +666,8 @@ test "output eviction invalidates tools first and recovers after interruption" {
     ));
     try testing.expect(tree.exists(io, output));
     try testing.expect(tree.exists(io, try Io.Dir.path.join(alloc, &.{ tool, ".seeded" })));
+    const marker = try Io.Dir.path.join(alloc, &.{ p.root, global.retention_marker_name });
+    try testing.expect(tree.exists(io, marker));
     const manifests = try Io.Dir.path.join(alloc, &.{ tool, "h" });
     try testing.expectEqual(@as(u64, 0), try tree.size(alloc, io, manifests));
 
@@ -695,7 +732,7 @@ test "a busy shared layer protects output candidates" {
     try testing.expect(tree.exists(io, try Io.Dir.path.join(alloc, &.{ p.shared_o, "aa" })));
 }
 
-test "a legacy run blocks every global removal" {
+test "an unrecognized run blocks global removal and trash recovery" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const alloc = arena_state.allocator();
@@ -709,6 +746,8 @@ test "a legacy run blocks every global removal" {
     try makeOutput(alloc, io, p, "aa", "0123456789");
     const legacy_run = try Io.Dir.path.join(alloc, &.{ p.runs, "legacy", "upper" });
     try Io.Dir.cwd().createDirPath(io, legacy_run);
+    const pending = try Io.Dir.path.join(alloc, &.{ p.root, ".trash", "pending" });
+    try writeTestFile(alloc, io, pending, "blob", "pending");
 
     const stats = try collect(&store, alloc, .{ .max_size = 1 });
     try testing.expectEqual(@as(usize, 0), stats.removals.len);
@@ -716,9 +755,10 @@ test "a legacy run blocks every global removal" {
     try testing.expect(tree.exists(io, try Io.Dir.path.join(alloc, &.{ p.shared_o, "aa" })));
     const manifest = try Io.Dir.path.join(alloc, &.{ p.tools, test_tool_a, "h", "manifest" });
     try testing.expect(tree.exists(io, manifest));
+    try testing.expect(tree.exists(io, pending));
 }
 
-test "seed markers prevent evicted data from returning" {
+test "retention tombstones prevent reseeding and leave v1 intact" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const alloc = arena_state.allocator();
@@ -730,13 +770,18 @@ test "seed markers prevent evicted data from returning" {
     const p = try testLayout(alloc, io, &store);
     try makeTool(alloc, io, p, test_tool_a);
     try makeOutput(alloc, io, p, "aa", "0123456789");
+    try writeTestFile(alloc, io, root, "global/v1/shared/o/cc/blob", "v1");
     _ = try collect(&store, alloc, .{ .max_size = 1 });
 
     const legacy = try Io.Dir.path.join(alloc, &.{ root, "legacy" });
     try writeTestFile(alloc, io, legacy, "h/restored", "bad");
     try writeTestFile(alloc, io, legacy, "o/bb/blob", "bad");
-    try global.ensureLayout(alloc, io, &store, legacy, test_tool_a);
-    const restored = try Io.Dir.path.join(alloc, &.{ p.tools, test_tool_a, "h", "restored" });
+    try global.ensureLayout(alloc, io, &store, legacy, test_tool_b);
+    const restored = try Io.Dir.path.join(alloc, &.{ p.tools, test_tool_b, "h", "restored" });
     try testing.expect(!tree.exists(io, restored));
+    const new_marker = try Io.Dir.path.join(alloc, &.{ p.tools, test_tool_b, ".seeded" });
+    try testing.expect(tree.exists(io, new_marker));
     try testing.expect(!tree.exists(io, try Io.Dir.path.join(alloc, &.{ p.shared_o, "bb" })));
+    const v1_output = try Io.Dir.path.join(alloc, &.{ root, "global", "v1", "shared", "o", "cc" });
+    try testing.expect(tree.exists(io, v1_output));
 }
