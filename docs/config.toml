@@ -1,0 +1,25 @@
+# The shed guide, served at baskingspot.dev/shed/. The theme and the site
+# build come from baskingspot-docs; the router in baskingspot/site serves
+# /shed/... from the built site.
+base_url = "https://baskingspot.dev/shed"
+theme = "baskingspot"
+title = "shed"
+description = "Keep Zig's local build caches per checkout, deduplicated, and collected."
+
+generate_feeds = false
+build_search_index = false
+
+[markdown]
+insert_anchor_links = "heading"
+
+[markdown.highlighting]
+# An unknown fence language is a build error, not an unhighlighted block.
+error_on_missing_language = true
+light_theme = "github-light"
+dark_theme = "github-dark"
+
+[extra]
+repo = "baskingspot/shed"
+# The command reference is a page, not a docgen API, so there is no API link.
+api = false
+third_party = false

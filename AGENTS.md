@@ -4,27 +4,48 @@ Working notes for AI coding agents in baskingspot/shed.
 
 ## What this is
 
-Keep Zig's local build caches per checkout, deduplicated, and collected. It is
-incubating: unstable, with no promises about its interface.
+Keep Zig's local build caches per checkout, deduplicated, and collected. shed
+is a program, not a library: releases ship binaries for Linux and macOS.
 
 A wrapper around `zig` that sets `ZIG_LOCAL_CACHE_DIR` to one cache per checkout
 under a managed root, leases each cache while a build runs, seeds a new checkout
 from a sibling worktree, hardlinks duplicate outputs, and collects caches whose
-checkout is gone or idle. `src/Store.zig` holds the layout and lock protocol;
-read its module doc before changing a lock or a rename.
+checkout is gone or idle. On Linux it also mounts a private overlay view of
+Zig's global cache under `global/v2`. `src/Store.zig` holds the layout and lock
+protocol; read its module doc before changing a lock or a rename.
 
 ## Environment
 
 Zig 0.17.1, the current stable. The flake is the tool contract, from
 `baskingspot/nix`: direnv loads the dev shell from `.envrc`, which provides Zig,
-`ziglint`, and the base tools. Nothing comes from the system PATH.
+`ziglint`, and the base and docs tools. Nothing comes from the system PATH.
 The shell is already in it, so run commands directly. For another directory's
 dev shell, use `direnv exec <dir> <command>`. The justfile is the command
-interface: `just test`, `just lint`, `just package`, `just ci`. Run `just fmt`
-before you commit.
+interface: `just test`, `just lint`, `just package`, `just doc`, `just ci`. Run
+`just fmt` before you commit.
 
 `build.zig.zon`'s `minimum_zig_version` is 0.17.1. This repo builds only on
 0.17.
+
+## Docs
+
+Human docs live in `README.md`, `docs/config.toml`, and `docs/content/`.
+Agent-facing design and research notes live in `docs/slop/`. The README and
+guide must not link `docs/slop/`; `AGENTS.md` and code comments may link it.
+
+The guide is `docs/content/_index.md`, served at baskingspot.dev/shed/. The
+command reference is `docs/content/reference.md`, generated from the CLI help
+by `zig build reference`; do not edit the generated page. `just doc` runs the
+reference step and builds the site into `zig-out/site/shed/`; `just guide`
+serves it with live reload. The README and guide follow the org's voice and
+structure guides in `baskingspot/.github/docs/`, and the README's first
+paragraph equals the GitHub About text and `docs/config.toml` description.
+
+The site's changelog page is the root `CHANGELOG.md`, which `baskingspot-docs`
+copies in for the build. Do not add a second changelog file.
+
+Run `zig build reference` when CLI usage or help text changes. Run `just lint`
+after docs edits; it checks Markdown and TOML formatting with `oxfmt`.
 
 ## Rules
 
@@ -35,8 +56,8 @@ before you commit.
 - `test/global-retention.sh` is the real-Zig mixed v1/v2 regression. Run it with `just test-global-retention OLD_SHED REAL_ZIG`. It uses only a temporary cache.
 - Never delete files inside a Zig cache piecemeal. Collection removes the whole checkout cache because Zig's manifests do not store the output digest next to the manifest digest.
 - Manifests (`h/`) are copied, never hardlinked. Outputs (`o/`) may be hardlinked. ZIR (`z/`) is neither copied nor linked.
+- The global overlay resets whole layers when `SHED_GLOBAL_MAX_SIZE` or `--global-max-size` is set. Packages, runs, worktrees, and `store/v1` are outside that budget. A reset takes the generation lease exclusively without waiting; a busy build is left alone.
 - This repo's GitHub settings come from `baskingspot/.github`, with `just settings`. Do not change them by hand.
-- To graduate the project, follow the `baskingspot-new-repo` skill: logos, a real README, and the audit passing.
 
 ## Changelog
 
@@ -51,7 +72,9 @@ the command, flag, or error. One line, under Added, Changed, Fixed, or Removed.
 
 To release, run `release-prep.py VERSION` in the repo, with the script from
 `baskingspot/.github`, review the diff, commit it signed, push, then
-`gh workflow run release.yml -f version=X.Y.Z`. The prep moves the Unreleased
-section into a dated heading, sets `.version` in `build.zig.zon`, and points the
-install command at the tag. The workflow changes no files and creates no commit,
-and it refuses a version the changelog does not carry. Do not tag by hand.
+`just release VERSION`. The prep moves the Unreleased section into a dated
+heading, sets `.version` in `build.zig.zon`, and writes
+`docs/releases/vX.Y.Z.md` from the changelog section for the release notes.
+`just release` signs and pushes the tag; the tag-triggered `release.yml`
+workflow changes no files and creates no commit, and it refuses a version the
+changelog does not carry. Do not tag by hand.
