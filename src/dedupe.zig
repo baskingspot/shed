@@ -10,8 +10,8 @@
 const std = @import("std");
 const Blake3 = std.crypto.hash.Blake3;
 
-const Store = @import("Store.zig");
 const lease_test = @import("lease_test.zig");
+const Store = @import("Store.zig");
 const tree = @import("tree.zig");
 
 const log = std.log.scoped(.shed);

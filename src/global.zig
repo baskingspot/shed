@@ -56,8 +56,8 @@ const EnvironMap = std.process.Environ.Map;
 const testing = std.testing;
 const builtin = @import("builtin");
 
-const Store = @import("Store.zig");
 const lease_test = @import("lease_test.zig");
+const Store = @import("Store.zig");
 const tree = @import("tree.zig");
 
 const log = std.log.scoped(.shed);

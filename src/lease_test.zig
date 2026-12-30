@@ -2,10 +2,10 @@
 
 const std = @import("std");
 const Io = std.Io;
-const Allocator = std.mem.Allocator;
-const EnvironMap = std.process.Environ.Map;
 const mem = std.mem;
+const Allocator = std.mem.Allocator;
 const process = std.process;
+const EnvironMap = process.Environ.Map;
 const testing = std.testing;
 
 pub const helper_mode_name = "SHED_TEST_LEASE_HELPER";
