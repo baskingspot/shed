@@ -1,4 +1,7 @@
-//! Collect managed checkout caches.
+//! Collect managed checkout caches and opted-in global-cache layers.
+//!
+//! Global collection reports apparent bytes. Dry-run skips every destructive
+//! cleanup, including stale runs and interrupted trash deletion.
 //!
 //! A cache is collected when its checkout directory no longer exists, when it
 //! has gone idle past the retention window, or when the managed caches exceed
@@ -13,15 +16,21 @@ const Allocator = std.mem.Allocator;
 const testing = std.testing;
 
 const global = @import("global.zig");
+const global_gc = @import("global_gc.zig");
 const Store = @import("Store.zig");
 const tree = @import("tree.zig");
 
 const log = std.log.scoped(.shed);
 
+pub const GlobalKind = global_gc.Kind;
+pub const GlobalEntry = global_gc.Entry;
+pub const GlobalStats = global_gc.Stats;
+
 // ast-grep-ignore: public-struct-field-default -- options bag: callers override one knob
 pub const Options = struct {
     idle_days: u32 = Store.default_idle_days,
     max_size: u64 = Store.default_max_size,
+    global_max_size: u64 = Store.default_global_max_size,
     dry_run: bool = false,
 };
 
@@ -55,6 +64,7 @@ pub const Stats = struct {
     busy: usize,
     store_files: u64,
     store_bytes: u64,
+    global: GlobalStats,
 
     pub const empty: Stats = .{
         .scanned = 0,
@@ -65,6 +75,7 @@ pub const Stats = struct {
         .busy = 0,
         .store_files = 0,
         .store_bytes = 0,
+        .global = .empty,
     };
 };
 
@@ -86,11 +97,20 @@ pub fn collect(store: *Store, alloc: Allocator, opts: Options, now_ns: i64) !Sta
     try store.ensure();
     const worktrees = try store.worktreesDir(alloc);
     const trash_dir = try Io.Dir.path.join(alloc, &.{ worktrees, Store.trash_dir_name });
-    try cleanTrash(store, alloc, trash_dir);
-    _ = global.cleanStaleRuns(store, alloc, store.io, now_ns) catch |err| blk: {
-        log.debug("stale run cleanup failed: {t}", .{err});
-        break :blk 0;
-    };
+    var global_stats: GlobalStats = .empty;
+    if (opts.global_max_size > 0) {
+        global_stats = try global_gc.collect(store, alloc, .{
+            .max_size = opts.global_max_size,
+            .dry_run = opts.dry_run,
+        });
+    }
+    if (!opts.dry_run) {
+        try cleanTrash(store, alloc, trash_dir);
+        _ = global.cleanStaleRuns(store, alloc, store.io, now_ns) catch |err| blk: {
+            log.debug("stale run cleanup failed: {t}", .{err});
+            break :blk 0;
+        };
+    }
 
     const keys = try store.listKeys(alloc);
     var entries: std.ArrayList(Entry) = .empty;
@@ -151,6 +171,7 @@ pub fn collect(store: *Store, alloc: Allocator, opts: Options, now_ns: i64) !Sta
     }
 
     var stats: Stats = .empty;
+    stats.global = global_stats;
     stats.scanned = entries.items.len;
     stats.remaining_count = entries.items.len;
     stats.remaining_bytes = total_bytes;
@@ -289,6 +310,17 @@ fn makeEntry(
         .repo = null,
         .created_ns = 1,
         .last_used_ns = last_used_ns,
+    });
+}
+
+fn makeRunMetadata(alloc: Allocator, io: Io, run_dir: []const u8) !void {
+    try Io.Dir.cwd().writeFile(io, .{
+        .sub_path = try Io.Dir.path.join(alloc, &.{ run_dir, global.run_tool_id_name }),
+        .data = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    });
+    try Io.Dir.cwd().writeFile(io, .{
+        .sub_path = try Io.Dir.path.join(alloc, &.{ run_dir, global.run_lease_name }),
+        .data = "",
     });
 }
 
@@ -471,7 +503,26 @@ test "dry run reports removals without touching the cache" {
     const key = try Store.keyFor(alloc, gone);
     try makeEntry(&store, alloc, root, key, gone, 1_000, "gone");
 
-    const stats = try collect(&store, alloc, .{ .dry_run = true }, 1_000);
+    const p = try global.paths(alloc, &store);
+    const stale_run = try Io.Dir.path.join(alloc, &.{ p.runs, "stale" });
+    try Io.Dir.cwd().createDirPath(io, stale_run);
+    try makeRunMetadata(alloc, io, stale_run);
+    const worktrees = try store.worktreesDir(alloc);
+    const pending_trash = try Io.Dir.path.join(
+        alloc,
+        &.{ worktrees, Store.trash_dir_name, "pending" },
+    );
+    try Io.Dir.cwd().createDirPath(io, pending_trash);
+
+    const now: i64 = 1_000_000_000_000_000_000;
+    const old_time = now - global.stale_run_ns - 1;
+    try Io.Dir.cwd().setTimestamps(io, stale_run, .{
+        .access_timestamp = .{ .new = .{ .nanoseconds = old_time } },
+        .modify_timestamp = .{ .new = .{ .nanoseconds = old_time } },
+    });
+    const stats = try collect(&store, alloc, .{ .dry_run = true }, now);
     try testing.expectEqual(@as(usize, 1), stats.removals.len);
     try testing.expect(tree.exists(io, try store.entryDir(alloc, key)));
+    try testing.expect(tree.exists(io, stale_run));
+    try testing.expect(tree.exists(io, pending_trash));
 }
