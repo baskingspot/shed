@@ -39,10 +39,11 @@ pub const StatusSize = struct {
     complete: bool,
 };
 
-/// Apparent size for status output. A child directory can vanish while the
-/// walk passes through it; skip the vanished child and keep moving. If the
-/// walker stalls on repeated FileNotFound errors, stop and mark the total
-/// incomplete instead of failing status.
+/// Apparent size for status output. A child directory can vanish or refuse
+/// to open while the walk passes through it; skip that child and keep moving.
+/// Unreadable children mark the total incomplete instead of failing status.
+/// If the walker stalls on repeated FileNotFound errors, stop and mark the
+/// total incomplete.
 pub fn statusSize(alloc: Allocator, io: Io, path: []const u8) !StatusSize {
     var dir = Io.Dir.cwd().openDir(io, path, .{ .iterate = true }) catch |err| switch (err) {
         error.FileNotFound, error.NotDir => return .{ .bytes = 0, .complete = true },
@@ -67,7 +68,10 @@ pub fn statusSize(alloc: Allocator, io: Io, path: []const u8) !StatusSize {
                 }
                 continue;
             },
-            else => return err,
+            else => {
+                complete = false;
+                continue;
+            },
         };
         const entry = maybe_entry orelse break;
         if (entry.kind != .file) continue;
@@ -114,4 +118,26 @@ test "size sums files and ignores a missing tree" {
     const missing = try Io.Dir.path.join(alloc, &.{ root, "missing" });
     try testing.expectEqual(@as(u64, 0), try size(alloc, io, missing));
     try testing.expectEqual(@as(u64, 0), (try statusSize(alloc, io, missing)).bytes);
+}
+
+test "statusSize marks an unreadable child incomplete and keeps walking" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const alloc = arena_state.allocator();
+    const io = testing.io;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.createDirPath(io, "a/hidden");
+    try tmp.dir.writeFile(io, .{ .sub_path = "a/one", .data = "12345" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "a/hidden/secret", .data = "abc" });
+    const root = try tmp.dir.realPathFileAlloc(io, ".", alloc);
+    const hidden = try Io.Dir.path.join(alloc, &.{ root, "a", "hidden" });
+    try Io.Dir.cwd().setFilePermissions(io, hidden, .fromMode(0o000), .{});
+    defer Io.Dir.cwd().setFilePermissions(io, hidden, .fromMode(0o700), .{}) catch {};
+
+    const measured = try statusSize(alloc, io, root);
+    try testing.expect(!measured.complete);
+    try testing.expectEqual(@as(u64, 5), measured.bytes);
 }

@@ -711,10 +711,7 @@ fn runStatus(ctx: Context, rest: []const []const u8, stdout: *Io.Writer, stderr:
     for (keys) |key| {
         const rec = store.readRecord(ctx.alloc, key);
         const cache = try store.cacheDir(ctx.alloc, key);
-        const measured = tree.statusSize(ctx.alloc, ctx.io, cache) catch tree.StatusSize{
-            .bytes = 0,
-            .complete = false,
-        };
+        const measured = measureStatusSize(ctx.alloc, ctx.io, cache);
         if (!measured.complete) status_incomplete = true;
         total +|= measured.bytes;
 
@@ -811,6 +808,10 @@ fn runStatus(ctx: Context, rest: []const []const u8, stdout: *Io.Writer, stderr:
     return 0;
 }
 
+fn measureStatusSize(alloc: Allocator, io: Io, path: []const u8) tree.StatusSize {
+    return tree.statusSize(alloc, io, path) catch .{ .bytes = 0, .complete = false };
+}
+
 fn statusRowLessThan(_: void, a: StatusRow, b: StatusRow) bool {
     const order = std.mem.order(u8, a.checkout, b.checkout);
     if (order != .eq) return order == .lt;
@@ -873,17 +874,17 @@ fn writeSpaceSummary(
 ) !void {
     const alloc = ctx.alloc;
     const p = try global.paths(alloc, store);
-    const shared_o = try tree.statusSize(alloc, ctx.io, p.shared_o);
-    const shared_p = try tree.statusSize(alloc, ctx.io, p.shared_p);
+    const shared_o = measureStatusSize(alloc, ctx.io, p.shared_o);
+    const shared_p = measureStatusSize(alloc, ctx.io, p.shared_p);
     const shared_bytes = shared_o.bytes +| shared_p.bytes;
     const shared_complete = shared_o.complete and shared_p.complete;
-    const tools = try tree.statusSize(alloc, ctx.io, p.tools);
-    const runs = try tree.statusSize(alloc, ctx.io, p.runs);
+    const tools = measureStatusSize(alloc, ctx.io, p.tools);
+    const runs = measureStatusSize(alloc, ctx.io, p.runs);
     const trash_path = try Io.Dir.path.join(alloc, &.{ p.root, ".trash" });
     const trash_present = tree.exists(ctx.io, trash_path);
-    const trash = try tree.statusSize(alloc, ctx.io, trash_path);
+    const trash = measureStatusSize(alloc, ctx.io, trash_path);
     const store_dir = try store.storeDir(alloc);
-    const store_bytes = try tree.statusSize(alloc, ctx.io, store_dir);
+    const store_bytes = measureStatusSize(alloc, ctx.io, store_dir);
     const global_incomplete = !shared_complete or !tools.complete or !runs.complete or
         (trash_present and !trash.complete);
 
@@ -1256,6 +1257,50 @@ test "status lists managed caches and apparent layer bytes" {
         budget_writer.buffered(),
         "global: 8 B of 1 GiB apparent\n",
     ) != null);
+}
+
+test "status reports unreadable global layers incomplete" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const alloc = arena_state.allocator();
+    const io = testing.io;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", alloc);
+    const store_root = try Io.Dir.path.join(alloc, &.{ root, "shed" });
+    var env: EnvironMap = .init(alloc);
+    try env.put("SHED_CACHE_DIR", store_root);
+    try env.put("SHED_NO_GC", "1");
+
+    var store: Store = .init(alloc, io, store_root);
+    try store.ensure();
+    const p = try global.paths(alloc, &store);
+    try writeTestFile(alloc, io, p.runs, "run/f", "123456");
+    const nested = try Io.Dir.path.join(alloc, &.{ p.runs, "run", "work", "work" });
+    try Io.Dir.cwd().createDirPath(io, nested);
+    try Io.Dir.cwd().setFilePermissions(io, nested, .fromMode(0o000), .{});
+    defer Io.Dir.cwd().setFilePermissions(io, nested, .fromMode(0o700), .{}) catch {};
+
+    var out_buf: [4096]u8 = undefined;
+    var out_writer: Io.Writer = .fixed(&out_buf);
+    var err_buf: [1024]u8 = undefined;
+    var err_writer: Io.Writer = .fixed(&err_buf);
+    const code = try runCli(.{
+        .io = io,
+        .alloc = alloc,
+        .env = &env,
+        .cwd = root,
+        .self_exe = null,
+    }, "shed", &.{"status"}, &out_writer, &err_writer);
+    try testing.expectEqual(@as(u8, 0), code);
+    try testing.expectEqualStrings("", err_writer.buffered());
+    try testing.expect(std.mem.find(
+        u8,
+        out_writer.buffered(),
+        "global apparent: shared 0 B, tools 0 B, runs 6 B (incomplete)\n",
+    ) != null);
+    try testing.expect(std.mem.find(u8, out_writer.buffered(), "root: ") != null);
 }
 
 test "status puts state before checkout and distinguishes idle from in use" {

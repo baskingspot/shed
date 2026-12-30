@@ -5,6 +5,10 @@ All notable changes to shed are recorded here. The format follows
 
 ## [Unreleased]
 
+### Fixed
+
+- `shed status` reports a global layer as `(incomplete)` instead of failing with `AccessDenied` when a directory beneath it cannot be read, such as a stale overlay run's mode-000 `work/work`.
+
 ## [0.1.0] - 2026-12-30
 
 ### Added
