@@ -20,7 +20,7 @@ with stdio inherited. Each checkout has its own manifest directory, so two
 checkouts of one repository do not wait on each other's manifest locks.
 
 On Linux, `shed zig` also sets `ZIG_GLOBAL_CACHE_DIR` to a private overlay view
-under `$SHED_CACHE_DIR/global/v1/view`. Zig compiles the build runner and
+under `$SHED_CACHE_DIR/global/v2/view`. Zig compiles the build runner and
 `compiler_rt` into the global cache and holds their manifest locks for the
 compile. The view mounts `shared/{o,p}` and `tools/<id>/{h,z,b}` as lower
 layers over a per-build upper layer, so manifest locks are per build. New or
@@ -108,17 +108,18 @@ $SHED_CACHE_DIR/
   worktrees/v1/<checkout digest>/lease.lock    shared by builds, exclusive for collection
   worktrees/v1/.coordination                    gate between lease acquisition and removal
   worktrees/v1/.trash/                          caches renamed aside before deletion
-  global/v1/shared/{o,p}/                       shared global-cache outputs and packages
-  global/v1/tools/<id>/{h,z,b}/                 global manifests, ZIR, and builtins per zig binary
-  global/v1/runs/<random>/{upper,work}/         overlay upper layer for one build
-  global/v1/view/                               fixed ZIG_GLOBAL_CACHE_DIR mountpoint
+  global/v1/                                    legacy overlay, left untouched and outside GC
+  global/v2/shared/{o,p}/                       shared global-cache outputs and packages
+  global/v2/tools/<id>/{h,z,b}/                 global manifests, ZIR, and builtins per zig binary
+  global/v2/runs/<random>/{upper,work}/         overlay upper layer for one build
+  global/v2/view/                               fixed ZIG_GLOBAL_CACHE_DIR mountpoint
   store/v1/<xx>/<blake3>                        hardlink blobs shared across caches
   bin/zig                                       optional shim installed by `shed setup`
 ```
 
 ## Limits
 
-- The worktree budget counts only worktree caches under `SHED_CACHE_DIR`. The optional global budget counts shared global outputs and tool layers under `global/v1`; packages, runs, and `store/v1` are excluded. Unreferenced store blobs are pruned. The legacy Zig global cache and package directory stay untouched. `shed status` reports apparent layer sizes even with no worktree caches. Seeding never falls back to a byte copy when reflink is unsupported; the shared and tool layers start with a valid empty layout instead. The overlay needs Linux user namespaces and overlayfs with `userxattr`; on other systems, or when mounting fails, shed warns and falls back to the shared global cache. An explicit `ZIG_GLOBAL_CACHE_DIR` outside `~/.cache/zig` is left alone. `shed gc` removes overlay run directories older than a day.
+- The worktree budget counts only worktree caches under `SHED_CACHE_DIR`. The optional global budget counts shared global outputs and tool layers under `global/v2`; packages, runs, and `store/v1` are excluded. `shed gc` never migrates, traverses, or deletes the legacy `global/v1` overlay; `shed status` reports that it is present and outside GC. Unreferenced store blobs are pruned. The legacy Zig global cache and package directory stay untouched. `shed status` reports apparent layer sizes even with no worktree caches. Seeding never falls back to a byte copy when reflink is unsupported; the shared and tool layers start with a valid empty layout instead. The overlay needs Linux user namespaces and overlayfs with `userxattr`; on other systems, or when mounting fails, shed warns and falls back to the shared global cache. An explicit `ZIG_GLOBAL_CACHE_DIR` outside `~/.cache/zig` is left alone. `shed gc` removes overlay run directories older than a day.
 - Whole-cache compilations replace `o/<digest>` by rename and never write inside it, so hardlinking those outputs is safe. `-fincremental` writes outputs in place; shed detects the flag, copies this cache's linked outputs apart, and marks the cache non-shareable. A `build.zig` that sets `compile.incremental = true` is invisible to the wrapper; do not share such a cache.
 - ZIR files under `z/` are never copied or linked. Zig rewrites them in place and records the source inode and mtime, so they never transfer between checkouts.
 - Linux and macOS are supported. The flake and release build those two systems.

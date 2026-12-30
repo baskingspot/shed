@@ -65,8 +65,8 @@ const gc_help =
     \\
     \\Remove managed checkout caches whose checkout is gone, idle past the
     \\window, or over the size budget, oldest first. Then prune unreferenced
-    \\store blobs. With a global budget, remove oldest global outputs and tool
-    \\layers over that budget.
+    \\store blobs. With a global budget, remove oldest outputs and tool layers
+    \\under global/v2 over that budget.
     \\
     \\Options:
     \\  -n, --dry-run              Report what would be removed
@@ -83,10 +83,11 @@ const gc_help =
 const status_help =
     \\Usage: shed status
     \\
-    \\Show worktree cache usage against the budget, apparent global layer and
-    \\store sizes, the cache root, and one row per managed checkout cache.
-    \\States are live, idle (past the idle window), in use (a build holds its
-    \\lease), gone (the checkout is missing), and no record.
+    \\Show worktree cache usage against the budget, apparent global/v2 layer
+    \\and store sizes, legacy global/v1 presence, the cache root, and one row
+    \\per managed checkout cache. States are live, idle (past the idle window),
+    \\in use (a build holds its lease), gone (the checkout is missing), and no
+    \\record.
     \\
     \\Options:
     \\  -h, --help  Show this help
@@ -121,7 +122,8 @@ const zig_help =
     \\
     \\Run zig with ZIG_LOCAL_CACHE_DIR set to this checkout's managed cache.
     \\Arguments go to the real zig binary unchanged. When this binary is linked
-    \\as `zig`, the same wrapper runs directly.
+    \\as `zig`, the same wrapper runs directly. On Linux the global cache uses a
+    \\private overlay under $SHED_CACHE_DIR/global/v2.
     \\
     \\Environment:
     \\  SHED_ZIG       Real zig binary when PATH holds the shed shim
@@ -851,7 +853,7 @@ fn writeSpaceSummary(ctx: Context, store: *const Store, out: *Io.Writer) !void {
     var tools_buf: [32]u8 = undefined;
     var runs_buf: [32]u8 = undefined;
     var store_buf: [32]u8 = undefined;
-    try ctx.palette.paint(out, .bold, "global apparent:");
+    try ctx.palette.paint(out, .bold, "global/v2 apparent:");
     try out.print(" shared {s}, tools {s}, runs {s}{s}\n", .{
         try formatSize(&shared_buf, shared.bytes),
         try formatSize(&tools_buf, tools.bytes),
@@ -863,6 +865,11 @@ fn writeSpaceSummary(ctx: Context, store: *const Store, out: *Io.Writer) !void {
         try formatSize(&store_buf, store_bytes.bytes),
         if (store_bytes.complete) "" else " (incomplete)",
     });
+    const legacy = try Io.Dir.path.join(alloc, &.{ store.root, "global", "v1" });
+    if (tree.exists(ctx.io, legacy)) {
+        try ctx.palette.paint(out, .bold, "legacy global/v1:");
+        try out.writeAll(" present (outside gc)\n");
+    }
 }
 
 fn formatSize(buf: *[32]u8, bytes: u64) ![]const u8 {
@@ -1163,7 +1170,7 @@ test "status lists managed caches and apparent layer bytes" {
     try testing.expect(std.mem.find(
         u8,
         out_writer.buffered(),
-        "global apparent: shared 7 B, tools 5 B, runs 6 B\n",
+        "global/v2 apparent: shared 7 B, tools 5 B, runs 6 B\n",
     ) != null);
     try testing.expect(std.mem.find(
         u8,
@@ -1286,6 +1293,43 @@ test "status puts state before checkout and distinguishes idle from in use" {
     try testing.expectEqual(@as(u8, 0), tty_code);
     try testing.expect(std.mem.find(u8, tty_writer.buffered(), "\x1b[1m") != null);
     try testing.expect(std.mem.find(u8, tty_writer.buffered(), "\x1b[") != null);
+}
+
+test "status reports legacy global/v1 presence without collecting it" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const alloc = arena_state.allocator();
+    const io = testing.io;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", alloc);
+    const store_root = try Io.Dir.path.join(alloc, &.{ root, "shed" });
+    var env: EnvironMap = .init(alloc);
+    try env.put("SHED_CACHE_DIR", store_root);
+    try env.put("SHED_NO_GC", "1");
+
+    var store: Store = .init(alloc, io, store_root);
+    try store.ensure();
+    try writeTestFile(alloc, io, store_root, "global/v1/shared/o/legacy", "old-bytes");
+
+    var out_buf: [4096]u8 = undefined;
+    var out_writer: Io.Writer = .fixed(&out_buf);
+    var err_buf: [1024]u8 = undefined;
+    var err_writer: Io.Writer = .fixed(&err_buf);
+    const code = try runCli(.{
+        .io = io,
+        .alloc = alloc,
+        .env = &env,
+        .cwd = root,
+        .self_exe = null,
+    }, "shed", &.{"status"}, &out_writer, &err_writer);
+    try testing.expectEqual(@as(u8, 0), code);
+    try testing.expect(std.mem.find(
+        u8,
+        out_writer.buffered(),
+        "legacy global/v1: present (outside gc)\n",
+    ) != null);
 }
 
 fn writeTestFile(
