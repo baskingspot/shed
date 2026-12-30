@@ -430,6 +430,14 @@ test "collect removes stale overlay runs and keeps fresh ones" {
     try Io.Dir.cwd().createDirPath(io, young_nested);
     try Io.Dir.cwd().setFilePermissions(io, young_nested, .fromMode(0o000), .{});
 
+    const tool_id = try Store.keyFor(alloc, "/zig/bin/zig");
+    for ([_][]const u8{ old_run, young_run }) |run_dir| {
+        const tool_path = try Io.Dir.path.join(alloc, &.{ run_dir, global.run_tool_id_name });
+        try Io.Dir.cwd().writeFile(io, .{ .sub_path = tool_path, .data = tool_id });
+        const lease_path = try Io.Dir.path.join(alloc, &.{ run_dir, global.run_lease_name });
+        try Io.Dir.cwd().writeFile(io, .{ .sub_path = lease_path, .data = "" });
+    }
+
     const old_time: i64 = 1_000_000_000_000_000_000;
     try Io.Dir.cwd().setTimestamps(io, old_run, .{
         .access_timestamp = .{ .new = .{ .nanoseconds = old_time } },

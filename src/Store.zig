@@ -55,6 +55,8 @@ pub const trash_dir_name = ".trash";
 /// 20 GiB across all managed caches. Collection evicts least recently used
 /// caches when the total passes this.
 pub const default_max_size: u64 = 20 * 1024 * 1024 * 1024;
+/// Global output retention is opt-in. Zero disables it.
+pub const default_global_max_size: u64 = 0;
 /// 14 days without a build.
 pub const default_idle_days: u32 = 14;
 /// How often a wrapped build may run collection on its own.

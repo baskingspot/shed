@@ -20,6 +20,11 @@
 //! tools/<id>/.seeded    marker: the tool layer was seeded
 //! runs/<random>/upper/  writable upper layer for one invocation
 //! runs/<random>/work/   overlay work directory for one invocation
+//! runs/<random>/tool_id raw hex id of the tool layer used by this run
+//! runs/<random>/lease.lock shared for the life of the run
+//! .coordination         serializes layer leases with retention renames
+//! .leases/shared.lock   shared while the shared lower layer is live
+//! .leases/tools/<id>.lock shared while that tool lower layer is live
 //! view/                 fixed mountpoint exported as ZIG_GLOBAL_CACHE_DIR
 //! ```
 //!
@@ -35,6 +40,12 @@
 //! never cross invocations. On exit, new or changed `h/` manifests, new `o/`
 //! and `b/` directory entries, and new `p/` files are copied to a fresh temp
 //! path and atomically renamed into the shared layers. `z/` is never promoted.
+//!
+//! A run is assembled under `runs/.tmp-<random>`. Its tool id and shared lease
+//! exist before an atomic rename publishes it under `runs/`. The run and layer
+//! leases stay held through unmount and promotion. Cleanup takes the run lease
+//! exclusively without waiting. Runs without valid metadata stay untouched,
+//! because an older shed binary can still own them.
 
 const std = @import("std");
 const ascii = std.ascii;
@@ -46,6 +57,7 @@ const testing = std.testing;
 const builtin = @import("builtin");
 
 const Store = @import("Store.zig");
+const lease_test = @import("lease_test.zig");
 const tree = @import("tree.zig");
 
 const log = std.log.scoped(.shed);
@@ -54,6 +66,12 @@ const log = std.log.scoped(.shed);
 const reflink_ioctl: u32 = 0x40049409;
 /// A run directory older than this is removed by `shed gc`.
 pub const stale_run_ns: i64 = 24 * 60 * 60 * 1_000_000_000;
+pub const run_lease_name = "lease.lock";
+pub const run_tool_id_name = "tool_id";
+const run_temp_prefix = ".tmp-";
+const coordination_name = ".coordination";
+const leases_name = ".leases";
+const shared_lease_name = "shared.lock";
 const seed_marker_name = ".seeded";
 
 const CloneResult = enum { cloned, unsupported };
@@ -90,6 +108,9 @@ pub const Paths = struct {
     shared_p: []const u8,
     tools: []const u8,
     runs: []const u8,
+    coordination: []const u8,
+    leases: []const u8,
+    leases_tools: []const u8,
     view: []const u8,
 };
 
@@ -100,6 +121,9 @@ pub fn paths(alloc: Allocator, store: *const Store) !Paths {
     const shared_p = try Io.Dir.path.join(alloc, &.{ shared, "p" });
     const tools = try Io.Dir.path.join(alloc, &.{ root, "tools" });
     const runs = try Io.Dir.path.join(alloc, &.{ root, "runs" });
+    const coordination = try Io.Dir.path.join(alloc, &.{ root, coordination_name });
+    const leases = try Io.Dir.path.join(alloc, &.{ root, leases_name });
+    const leases_tools = try Io.Dir.path.join(alloc, &.{ leases, "tools" });
     const view = try Io.Dir.path.join(alloc, &.{ root, "view" });
     return .{
         .root = root,
@@ -108,6 +132,9 @@ pub fn paths(alloc: Allocator, store: *const Store) !Paths {
         .shared_p = shared_p,
         .tools = tools,
         .runs = runs,
+        .coordination = coordination,
+        .leases = leases,
+        .leases_tools = leases_tools,
         .view = view,
     };
 }
@@ -191,12 +218,16 @@ pub const Run = struct {
     upper_dir: []const u8,
     work_dir: []const u8,
     view_dir: []const u8,
+    run_lease: Store.Lease,
+    shared_lease: Store.Lease,
+    tool_lease: Store.Lease,
     mounted: bool,
 
     /// Unmount, promote the upper layer into the shared store, and remove the
     /// run directory. Promotion failures are logged and never change the
-    /// child's exit code.
+    /// child's exit code. Every lease stays held until cleanup finishes.
     pub fn finish(self: *Run, exit_code: u8) void {
+        defer self.releaseLeases();
         if (self.mounted and builtin.os.tag == .linux) {
             if (self.alloc.dupeSentinel(u8, self.view_dir, 0)) |view_z| {
                 _ = linux.umount2(view_z.ptr, linux.MNT.DETACH);
@@ -215,7 +246,192 @@ pub const Run = struct {
         };
         cleanupRun(self.alloc, self.io, self.run_dir);
     }
+
+    fn releaseLeases(self: *Run) void {
+        self.run_lease.release();
+        self.tool_lease.release();
+        self.shared_lease.release();
+    }
 };
+
+fn openCoordination(alloc: Allocator, store: *Store, lock: Io.File.Lock) !Io.File {
+    const p = try paths(alloc, store);
+    const cwd = Io.Dir.cwd();
+    try cwd.createDirPath(store.io, p.runs);
+    try cwd.createDirPath(store.io, p.leases_tools);
+    return cwd.createFile(store.io, p.coordination, .{
+        .read = true,
+        .truncate = false,
+        .lock = lock,
+    });
+}
+
+/// Exclude run setup while the caller checks a layer lease and renames that
+/// layer. Release the returned file with `Store.unlockFile`.
+pub fn lockCoordination(alloc: Allocator, store: *Store) !Io.File {
+    return openCoordination(alloc, store, .exclusive);
+}
+
+fn acquireLayerLease(store: *Store, path: []const u8) !Store.Lease {
+    const file = try Io.Dir.cwd().createFile(store.io, path, .{
+        .read = true,
+        .truncate = false,
+        .lock = .shared,
+    });
+    return .{ .file = file, .io = store.io };
+}
+
+fn tryAcquireLayerLease(store: *Store, path: []const u8) !?Store.Lease {
+    const file = try Io.Dir.cwd().createFile(store.io, path, .{
+        .read = true,
+        .truncate = false,
+    });
+    errdefer file.close(store.io);
+    const locked = try file.tryLock(store.io, .exclusive);
+    if (!locked) {
+        file.close(store.io);
+        return null;
+    }
+    return .{ .file = file, .io = store.io };
+}
+
+/// Check the shared lower layer without waiting. The caller holds the global
+/// coordination lock through this check and any rename that follows it.
+pub fn tryAcquireSharedLayerLease(alloc: Allocator, store: *Store) !?Store.Lease {
+    const p = try paths(alloc, store);
+    const path = try Io.Dir.path.join(alloc, &.{ p.leases, shared_lease_name });
+    return tryAcquireLayerLease(store, path);
+}
+
+fn toolLayerLeasePath(alloc: Allocator, p: Paths, tool_id: []const u8) ![]const u8 {
+    if (!validToolId(tool_id)) return error.InvalidToolId;
+    const name = try alloc.print("{s}.lock", .{tool_id});
+    return Io.Dir.path.join(alloc, &.{ p.leases_tools, name });
+}
+
+/// Check one tool lower layer without waiting. The caller holds the global
+/// coordination lock through this check and any rename that follows it.
+pub fn tryAcquireToolLayerLease(
+    alloc: Allocator,
+    store: *Store,
+    tool_id: []const u8,
+) !?Store.Lease {
+    const p = try paths(alloc, store);
+    const path = try toolLayerLeasePath(alloc, p, tool_id);
+    return tryAcquireLayerLease(store, path);
+}
+
+/// Read and validate the tool id published with a run. Invalid or unreadable
+/// metadata is an error, so retention can fail closed instead of guessing.
+pub fn readRunToolId(alloc: Allocator, io: Io, run_dir: []const u8) ![]const u8 {
+    const path = try Io.Dir.path.join(alloc, &.{ run_dir, run_tool_id_name });
+    const id = try Io.Dir.cwd().readFileAlloc(io, path, alloc, .limited(65));
+    if (!validToolId(id)) return error.InvalidRunToolId;
+    return id;
+}
+
+fn validToolId(id: []const u8) bool {
+    if (id.len != 64) return false;
+    for (id) |char| {
+        if (ascii.isDigit(char)) continue;
+        if (char >= 'a' and char <= 'f') continue;
+        return false;
+    }
+    return true;
+}
+
+/// Try to exclude a running process from its published run directory. A
+/// missing lease is an error. Legacy runs need that distinction for safety.
+pub fn tryAcquireRunLease(alloc: Allocator, io: Io, run_dir: []const u8) !?Store.Lease {
+    const path = try Io.Dir.path.join(alloc, &.{ run_dir, run_lease_name });
+    const file = try Io.Dir.cwd().openFile(io, path, .{ .mode = .read_write });
+    errdefer file.close(io);
+    const locked = try file.tryLock(io, .exclusive);
+    if (!locked) {
+        file.close(io);
+        return null;
+    }
+    return .{ .file = file, .io = io };
+}
+
+fn acquireRunLease(io: Io, path: []const u8) !Store.Lease {
+    const file = try Io.Dir.cwd().createFile(io, path, .{
+        .read = true,
+        .truncate = false,
+        .lock = .shared,
+    });
+    return .{ .file = file, .io = io };
+}
+
+const PublishedRun = struct {
+    run_dir: []const u8,
+    upper_dir: []const u8,
+    work_dir: []const u8,
+    lease: Store.Lease,
+};
+
+fn publishRun(alloc: Allocator, io: Io, p: Paths, tool_id: []const u8) !PublishedRun {
+    var random: [16]u8 = undefined;
+    io.random(&random);
+    const run_name = try alloc.dupe(u8, &std.fmt.bytesToHex(random, .lower));
+    const temp_name = try alloc.print("{s}{s}", .{ run_temp_prefix, run_name });
+    const temp_dir = try Io.Dir.path.join(alloc, &.{ p.runs, temp_name });
+    const run_dir = try Io.Dir.path.join(alloc, &.{ p.runs, run_name });
+    const temp_upper = try Io.Dir.path.join(alloc, &.{ temp_dir, "upper" });
+    const temp_work = try Io.Dir.path.join(alloc, &.{ temp_dir, "work" });
+    const upper_dir = try Io.Dir.path.join(alloc, &.{ run_dir, "upper" });
+    const work_dir = try Io.Dir.path.join(alloc, &.{ run_dir, "work" });
+    errdefer cleanupRun(alloc, io, temp_dir);
+
+    const cwd = Io.Dir.cwd();
+    try cwd.createDirPath(io, temp_upper);
+    try cwd.createDirPath(io, temp_work);
+    const tool_path = try Io.Dir.path.join(alloc, &.{ temp_dir, run_tool_id_name });
+    try cwd.writeFile(io, .{ .sub_path = tool_path, .data = tool_id });
+    const lease_path = try Io.Dir.path.join(alloc, &.{ temp_dir, run_lease_name });
+    var lease = try acquireRunLease(io, lease_path);
+    errdefer lease.release();
+
+    // A scanner sees either no run or a complete run with its lease held.
+    try cwd.renamePreserve(temp_dir, cwd, run_dir, io);
+    return .{
+        .run_dir = run_dir,
+        .upper_dir = upper_dir,
+        .work_dir = work_dir,
+        .lease = lease,
+    };
+}
+
+fn prepareRun(alloc: Allocator, io: Io, store: *Store, tool_id: []const u8) !Run {
+    const coord = try openCoordination(alloc, store, .shared);
+    defer {
+        coord.unlock(io);
+        coord.close(io);
+    }
+    const p = try paths(alloc, store);
+    const shared_path = try Io.Dir.path.join(alloc, &.{ p.leases, shared_lease_name });
+    var shared_lease = try acquireLayerLease(store, shared_path);
+    errdefer shared_lease.release();
+    const tool_path = try toolLayerLeasePath(alloc, p, tool_id);
+    var tool_lease = try acquireLayerLease(store, tool_path);
+    errdefer tool_lease.release();
+    const published = try publishRun(alloc, io, p, tool_id);
+
+    return .{
+        .alloc = alloc,
+        .io = io,
+        .store = store,
+        .tool_id = tool_id,
+        .run_dir = published.run_dir,
+        .upper_dir = published.upper_dir,
+        .work_dir = published.work_dir,
+        .view_dir = p.view,
+        .run_lease = published.lease,
+        .shared_lease = shared_lease,
+        .tool_lease = tool_lease,
+        .mounted = false,
+    };
+}
 
 /// Seed the shared and tool layers if needed, create a run directory, and
 /// mount the private overlay view. Must run on Linux in the process that will
@@ -229,35 +445,15 @@ pub fn begin(
 ) !Run {
     if (builtin.os.tag != .linux) return error.OverlayUnsupported;
     const tool_id = try toolId(alloc, io, zig_exe);
+    var active = try prepareRun(alloc, io, store, tool_id);
+    errdefer active.finish(1);
     try ensureLayout(alloc, io, store, legacy, tool_id);
 
     const p = try paths(alloc, store);
-    var random: [16]u8 = undefined;
-    io.random(&random);
-    const run_name = try alloc.dupe(u8, &std.fmt.bytesToHex(random, .lower));
-    const run_dir = try Io.Dir.path.join(alloc, &.{ p.runs, run_name });
-    const upper_dir = try Io.Dir.path.join(alloc, &.{ run_dir, "upper" });
-    const work_dir = try Io.Dir.path.join(alloc, &.{ run_dir, "work" });
-    errdefer cleanupRun(alloc, io, run_dir);
-
-    const cwd = Io.Dir.cwd();
-    try cwd.createDirPath(io, upper_dir);
-    try cwd.createDirPath(io, work_dir);
-
     const tool_dir = try Io.Dir.path.join(alloc, &.{ p.tools, tool_id });
-    try mountOverlay(alloc, io, p.view, tool_dir, p.shared, upper_dir, work_dir);
-
-    return .{
-        .alloc = alloc,
-        .io = io,
-        .store = store,
-        .tool_id = tool_id,
-        .run_dir = run_dir,
-        .upper_dir = upper_dir,
-        .work_dir = work_dir,
-        .view_dir = p.view,
-        .mounted = true,
-    };
+    try mountOverlay(alloc, io, p.view, tool_dir, p.shared, active.upper_dir, active.work_dir);
+    active.mounted = true;
+    return active;
 }
 
 /// Create the store layout and seed `shared/{o,p}` and `tools/<id>/{h,z}` once
@@ -833,7 +1029,9 @@ fn chmodPath(io: Io, path: []const u8) void {
     };
 }
 
-/// Remove run directories older than `stale_run_ns`. Called by `shed gc`.
+/// Remove abandoned run directories older than `stale_run_ns`. A valid tool
+/// id and an existing lease make a run recognizable. Anything else stays in
+/// place so mixed old and new binaries fail closed. Called by `shed gc`.
 pub fn cleanStaleRuns(
     store: *Store,
     alloc: Allocator,
@@ -850,13 +1048,17 @@ pub fn cleanStaleRuns(
     var it = dir.iterate();
     while (try it.next(io)) |entry| {
         if (entry.kind != .directory) continue;
-        if (entry.name.len == 0 or entry.name[0] == '.') continue;
+        if (entry.name.len == 0) continue;
+        if (entry.name[0] == '.' and !std.mem.startsWith(u8, entry.name, run_temp_prefix)) continue;
         const stat = dir.statFile(io, entry.name, .{}) catch continue;
         const mtime_ns: i64 = @intCast(stat.mtime.nanoseconds);
         if (now_ns < mtime_ns) continue;
         if (now_ns - mtime_ns < stale_run_ns) continue;
         const run_dir = try Io.Dir.path.join(alloc, &.{ p.runs, entry.name });
+        _ = readRunToolId(alloc, io, run_dir) catch continue;
+        var lease = (tryAcquireRunLease(alloc, io, run_dir) catch continue) orelse continue;
         cleanupRun(alloc, io, run_dir);
+        lease.release();
         removed += 1;
     }
     return removed;
@@ -877,6 +1079,11 @@ fn writeRel(alloc: Allocator, io: Io, base: []const u8, rel: []const u8, data: [
     const parent = Io.Dir.path.dirname(path) orelse base;
     try Io.Dir.cwd().createDirPath(io, parent);
     try Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = data });
+}
+
+fn writeRunMetadata(alloc: Allocator, io: Io, run_dir: []const u8, tool_id: []const u8) !void {
+    try writeRel(alloc, io, run_dir, run_tool_id_name, tool_id);
+    try writeRel(alloc, io, run_dir, run_lease_name, "");
 }
 
 const SeedFixture = struct {
@@ -1358,16 +1565,24 @@ test "stale runs are removed and mode-000 work dirs are cleaned" {
     const p = try paths(alloc, &store);
     try Io.Dir.cwd().createDirPath(io, p.runs);
 
+    const tool_id = try Store.keyFor(alloc, "/zig/bin/zig");
     const old_run = try Io.Dir.path.join(alloc, &.{ p.runs, "oldrun" });
     const old_work = try Io.Dir.path.join(alloc, &.{ old_run, "work" });
     const old_nested = try Io.Dir.path.join(alloc, &.{ old_work, "work" });
     try Io.Dir.cwd().createDirPath(io, old_nested);
     try Io.Dir.cwd().setFilePermissions(io, old_nested, .fromMode(0o000), .{});
+    try writeRunMetadata(alloc, io, old_run, tool_id);
     const young_run = try Io.Dir.path.join(alloc, &.{ p.runs, "youngrun" });
     const young_work = try Io.Dir.path.join(alloc, &.{ young_run, "work" });
     const young_nested = try Io.Dir.path.join(alloc, &.{ young_work, "work" });
     try Io.Dir.cwd().createDirPath(io, young_nested);
     try Io.Dir.cwd().setFilePermissions(io, young_nested, .fromMode(0o000), .{});
+    try writeRunMetadata(alloc, io, young_run, tool_id);
+    const legacy_run = try Io.Dir.path.join(alloc, &.{ p.runs, "legacyrun" });
+    try Io.Dir.cwd().createDirPath(io, legacy_run);
+    const malformed_run = try Io.Dir.path.join(alloc, &.{ p.runs, "malformedrun" });
+    try Io.Dir.cwd().createDirPath(io, malformed_run);
+    try writeRunMetadata(alloc, io, malformed_run, "not-a-tool-id");
 
     const old_time: i64 = 1_000_000_000_000_000_000;
     try Io.Dir.cwd().setTimestamps(io, old_run, .{
@@ -1379,10 +1594,20 @@ test "stale runs are removed and mode-000 work dirs are cleaned" {
         .access_timestamp = .{ .new = .{ .nanoseconds = now - 1 } },
         .modify_timestamp = .{ .new = .{ .nanoseconds = now - 1 } },
     });
+    try Io.Dir.cwd().setTimestamps(io, legacy_run, .{
+        .access_timestamp = .{ .new = .{ .nanoseconds = old_time } },
+        .modify_timestamp = .{ .new = .{ .nanoseconds = old_time } },
+    });
+    try Io.Dir.cwd().setTimestamps(io, malformed_run, .{
+        .access_timestamp = .{ .new = .{ .nanoseconds = old_time } },
+        .modify_timestamp = .{ .new = .{ .nanoseconds = old_time } },
+    });
     const removed = try cleanStaleRuns(&store, alloc, io, now);
     try testing.expectEqual(@as(usize, 1), removed);
     try testing.expect(!tree.exists(io, old_run));
     try testing.expect(tree.exists(io, young_run));
+    try testing.expect(tree.exists(io, legacy_run));
+    try testing.expect(tree.exists(io, malformed_run));
 }
 
 test "stale run cleanup handles a clean run directory" {
@@ -1397,6 +1622,177 @@ test "stale run cleanup handles a clean run directory" {
     try Io.Dir.cwd().createDirPath(io, try Io.Dir.path.join(alloc, &.{ root, "run", "work" }));
     cleanupRun(alloc, io, try Io.Dir.path.join(alloc, &.{ root, "run" }));
     try testing.expect(!tree.exists(io, try Io.Dir.path.join(alloc, &.{ root, "run" })));
+}
+
+fn globalLeaseHelper(alloc: Allocator, io: Io) !void {
+    var env = try lease_test.environment(alloc);
+    const root = env.get(lease_test.store_root_name) orelse return error.TestUnexpectedResult;
+    const tool_id = env.get(lease_test.tool_id_name) orelse return error.TestUnexpectedResult;
+    var store: Store = .init(alloc, io, root);
+    var active = try prepareRun(alloc, io, &store, tool_id);
+    defer active.finish(1);
+    try lease_test.writeLine(io, Io.Dir.path.basename(active.run_dir));
+    try lease_test.waitForParent(io);
+}
+
+fn spawnGlobalHelper(
+    alloc: Allocator,
+    io: Io,
+    test_name: []const u8,
+    root: []const u8,
+    tool_id: []const u8,
+) !std.process.Child {
+    var env = try lease_test.environment(alloc);
+    _ = env.orderedRemove("TESTINGX_FILTER");
+    _ = env.orderedRemove("TESTINGX_SKIP");
+    try env.put(lease_test.helper_mode_name, "global-run");
+    try env.put(lease_test.store_root_name, root);
+    try env.put(lease_test.tool_id_name, tool_id);
+    return lease_test.spawn(alloc, io, test_name, &env);
+}
+
+fn setRunTimestamp(io: Io, run_dir: []const u8, timestamp_ns: i64) !void {
+    try Io.Dir.cwd().setTimestamps(io, run_dir, .{
+        .access_timestamp = .{ .new = .{ .nanoseconds = timestamp_ns } },
+        .modify_timestamp = .{ .new = .{ .nanoseconds = timestamp_ns } },
+    });
+}
+
+fn makeAbandonedRun(
+    alloc: Allocator,
+    io: Io,
+    p: Paths,
+    tool_id: []const u8,
+    old_time: i64,
+) ![]const u8 {
+    const run_dir = try Io.Dir.path.join(alloc, &.{ p.runs, "abandoned" });
+    const nested = try Io.Dir.path.join(alloc, &.{ run_dir, "work", "work" });
+    try Io.Dir.cwd().createDirPath(io, nested);
+    try Io.Dir.cwd().setFilePermissions(io, nested, .fromMode(0o000), .{});
+    try writeRunMetadata(alloc, io, run_dir, tool_id);
+    try setRunTimestamp(io, run_dir, old_time);
+    return run_dir;
+}
+
+const LayerExpectation = enum { busy, free };
+
+fn expectLayerLeases(
+    alloc: Allocator,
+    store: *Store,
+    tool_id: []const u8,
+    expected: LayerExpectation,
+) !void {
+    const coord = try lockCoordination(alloc, store);
+    defer store.unlockFile(coord);
+    const shared = try tryAcquireSharedLayerLease(alloc, store);
+    const tool = try tryAcquireToolLayerLease(alloc, store, tool_id);
+    switch (expected) {
+        .busy => {
+            try testing.expect(shared == null);
+            try testing.expect(tool == null);
+        },
+        .free => {
+            var shared_lease = shared orelse return error.TestUnexpectedResult;
+            shared_lease.release();
+            var tool_lease = tool orelse return error.TestUnexpectedResult;
+            tool_lease.release();
+        },
+    }
+}
+
+test "global run leases skip a live old run and release cleanly" {
+    const test_name = "global run leases skip a live old run and release cleanly";
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const alloc = arena_state.allocator();
+    const io = testing.io;
+    if (try lease_test.isHelper(alloc, "global-run")) {
+        try globalLeaseHelper(alloc, io);
+        return;
+    }
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", alloc);
+    const store_root = try Io.Dir.path.join(alloc, &.{ root, "shed" });
+    var store: Store = .init(alloc, io, store_root);
+    try store.ensure();
+    const p = try paths(alloc, &store);
+    const tool_id = try Store.keyFor(alloc, "/zig/bin/zig");
+    const old_time: i64 = 1_000_000_000_000_000_000;
+    const now = old_time + stale_run_ns + 1;
+    const abandoned = try makeAbandonedRun(alloc, io, p, tool_id, old_time);
+    const legacy = try Io.Dir.path.join(alloc, &.{ p.runs, "legacy" });
+    try Io.Dir.cwd().createDirPath(io, legacy);
+    try setRunTimestamp(io, legacy, old_time);
+
+    var child = try spawnGlobalHelper(alloc, io, test_name, store_root, tool_id);
+    defer child.kill(io);
+    const run_name = try lease_test.readLine(alloc, io, &child);
+    const active = try Io.Dir.path.join(alloc, &.{ p.runs, run_name });
+    try testing.expectEqualStrings(tool_id, try readRunToolId(alloc, io, active));
+    try testing.expect(tree.exists(io, try Io.Dir.path.join(alloc, &.{ active, "upper" })));
+    try testing.expect(tree.exists(io, try Io.Dir.path.join(alloc, &.{ active, "work" })));
+    try testing.expect(!try hasTempEntry(io, p.runs));
+    try setRunTimestamp(io, active, old_time);
+
+    const removed = try cleanStaleRuns(&store, alloc, io, now);
+    try testing.expectEqual(@as(usize, 1), removed);
+    try testing.expect(!tree.exists(io, abandoned));
+    try testing.expect(tree.exists(io, active));
+    try testing.expect(tree.exists(io, legacy));
+    try testing.expect((try tryAcquireRunLease(alloc, io, active)) == null);
+    try expectLayerLeases(alloc, &store, tool_id, .busy);
+
+    try lease_test.stop(io, &child);
+    try testing.expect(!tree.exists(io, active));
+    try testing.expect(tree.exists(io, legacy));
+    try expectLayerLeases(alloc, &store, tool_id, .free);
+}
+
+test "global run leases release on interruption" {
+    const test_name = "global run leases release on interruption";
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const alloc = arena_state.allocator();
+    const io = testing.io;
+    if (try lease_test.isHelper(alloc, "global-run")) {
+        try globalLeaseHelper(alloc, io);
+        return;
+    }
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", alloc);
+    const store_root = try Io.Dir.path.join(alloc, &.{ root, "shed" });
+    var store: Store = .init(alloc, io, store_root);
+    try store.ensure();
+    const p = try paths(alloc, &store);
+    const tool_id = try Store.keyFor(alloc, "/zig/bin/zig");
+    const old_time: i64 = 1_000_000_000_000_000_000;
+    const now = old_time + stale_run_ns + 1;
+    const legacy = try Io.Dir.path.join(alloc, &.{ p.runs, "legacy" });
+    try Io.Dir.cwd().createDirPath(io, legacy);
+    try setRunTimestamp(io, legacy, old_time);
+
+    var child = try spawnGlobalHelper(alloc, io, test_name, store_root, tool_id);
+    defer child.kill(io);
+    const run_name = try lease_test.readLine(alloc, io, &child);
+    const active = try Io.Dir.path.join(alloc, &.{ p.runs, run_name });
+    try setRunTimestamp(io, active, old_time);
+    lease_test.interrupt(io, &child);
+
+    try testing.expect(tree.exists(io, active));
+    var lease = (try tryAcquireRunLease(alloc, io, active)) orelse
+        return error.TestUnexpectedResult;
+    lease.release();
+    try expectLayerLeases(alloc, &store, tool_id, .free);
+    const removed = try cleanStaleRuns(&store, alloc, io, now);
+    try testing.expectEqual(@as(usize, 1), removed);
+    try testing.expect(!tree.exists(io, active));
+    try testing.expect(tree.exists(io, legacy));
 }
 
 test "overlay policy honors explicit global cache and off switch" {

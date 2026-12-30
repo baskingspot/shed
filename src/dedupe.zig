@@ -11,6 +11,7 @@ const std = @import("std");
 const Blake3 = std.crypto.hash.Blake3;
 
 const Store = @import("Store.zig");
+const lease_test = @import("lease_test.zig");
 const tree = @import("tree.zig");
 
 const log = std.log.scoped(.shed);
@@ -32,6 +33,7 @@ pub const Stats = struct {
     saved_bytes: u64,
     store_files: u64,
     store_bytes: u64,
+    busy: usize,
 
     pub const empty: Stats = .{
         .files_scanned = 0,
@@ -42,6 +44,7 @@ pub const Stats = struct {
         .saved_bytes = 0,
         .store_files = 0,
         .store_bytes = 0,
+        .busy = 0,
     };
 };
 
@@ -54,6 +57,10 @@ const Entry = struct {
 pub fn run(store: *Store, alloc: Allocator, opts: Options) !Stats {
     try store.ensure();
 
+    var stats: Stats = .empty;
+    var leases: std.ArrayList(Store.Lease) = .empty;
+    defer for (leases.items) |*lease| lease.release();
+
     var entries: std.ArrayList(Entry) = .empty;
     const keys = try store.listKeys(alloc);
     for (keys) |key| {
@@ -61,6 +68,17 @@ pub fn run(store: *Store, alloc: Allocator, opts: Options) !Stats {
         if (rec) |r| {
             if (r.incremental) continue;
         }
+        // Hold every included cache through hashing and replacement. Releasing
+        // after the scan would let a build change an output before the rename.
+        var lease = (try store.tryAcquireExclusiveLease(alloc, key)) orelse {
+            stats.busy += 1;
+            continue;
+        };
+        leases.append(alloc, lease) catch |err| {
+            lease.release();
+            return err;
+        };
+
         const cache = try store.cacheDir(alloc, key);
         const o_dir = try Io.Dir.path.join(alloc, &.{ cache, "o" });
         const open_result = Io.Dir.cwd().openDir(store.io, o_dir, .{ .iterate = true });
@@ -82,7 +100,6 @@ pub fn run(store: *Store, alloc: Allocator, opts: Options) !Stats {
 
     std.mem.sort(Entry, entries.items, {}, bySizeThenPath);
 
-    var stats: Stats = .empty;
     stats.files_scanned = entries.items.len;
     const store_dir = try store.storeDir(alloc);
     var inode_hashes: std.AutoHashMap(u64, [32]u8) = .init(alloc);
@@ -358,4 +375,114 @@ test "dedupe skips a cache marked incremental" {
 
     const stats = try run(&store, alloc, .{});
     try testing.expectEqual(@as(u64, 0), stats.saved_bytes);
+}
+
+fn dedupeLeaseHelper(alloc: Allocator, io: Io) !void {
+    var env = try lease_test.environment(alloc);
+    const root = env.get(lease_test.store_root_name) orelse return error.TestUnexpectedResult;
+    const key = env.get(lease_test.checkout_key_name) orelse return error.TestUnexpectedResult;
+    var store: Store = .init(alloc, io, root);
+    try store.ensure();
+    var lease = try store.acquireSharedLease(key);
+    defer lease.release();
+    try lease_test.writeLine(io, "ready");
+    try lease_test.waitForParent(io);
+}
+
+fn spawnDedupeHelper(
+    alloc: Allocator,
+    io: Io,
+    test_name: []const u8,
+    root: []const u8,
+    key: []const u8,
+) !std.process.Child {
+    var env = try lease_test.environment(alloc);
+    _ = env.orderedRemove("TESTINGX_FILTER");
+    _ = env.orderedRemove("TESTINGX_SKIP");
+    try env.put(lease_test.helper_mode_name, "dedupe");
+    try env.put(lease_test.store_root_name, root);
+    try env.put(lease_test.checkout_key_name, key);
+    return lease_test.spawn(alloc, io, test_name, &env);
+}
+
+test "dedupe skips a live cache across processes" {
+    const test_name = "dedupe skips a live cache across processes";
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const alloc = arena_state.allocator();
+    const io = testing.io;
+    if (try lease_test.isHelper(alloc, "dedupe")) {
+        try dedupeLeaseHelper(alloc, io);
+        return;
+    }
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", alloc);
+    var store: Store = .init(alloc, io, root);
+    try store.ensure();
+    const checkout = try Io.Dir.path.join(alloc, &.{ root, "checkout" });
+    try Io.Dir.cwd().createDirPath(io, checkout);
+    const key_a = try Store.keyFor(alloc, "/work/live-a");
+    const key_b = try Store.keyFor(alloc, "/work/live-b");
+    try writeRecord(&store, key_a, checkout);
+    try writeRecord(&store, key_b, checkout);
+    const path_a = try writeCacheFile(&store, alloc, key_a, "o/aaaa/one", "process-bytes");
+    const path_b = try writeCacheFile(&store, alloc, key_b, "o/bbbb/two", "process-bytes");
+
+    var child = try spawnDedupeHelper(alloc, io, test_name, root, key_a);
+    defer child.kill(io);
+    try testing.expectEqualStrings("ready", try lease_test.readLine(alloc, io, &child));
+    const busy = try run(&store, alloc, .{});
+    try testing.expectEqual(@as(usize, 1), busy.busy);
+    try testing.expectEqual(@as(u64, 0), busy.groups_linked);
+    const busy_a = try Io.Dir.cwd().statFile(io, path_a, .{});
+    const busy_b = try Io.Dir.cwd().statFile(io, path_b, .{});
+    try testing.expect(busy_a.inode != busy_b.inode);
+
+    try lease_test.stop(io, &child);
+    const later = try run(&store, alloc, .{});
+    try testing.expectEqual(@as(usize, 0), later.busy);
+    try testing.expectEqual(@as(u64, 1), later.groups_linked);
+    const later_a = try Io.Dir.cwd().statFile(io, path_a, .{});
+    const later_b = try Io.Dir.cwd().statFile(io, path_b, .{});
+    try testing.expectEqual(later_a.inode, later_b.inode);
+}
+
+test "dedupe proceeds after a lease holder is interrupted" {
+    const test_name = "dedupe proceeds after a lease holder is interrupted";
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const alloc = arena_state.allocator();
+    const io = testing.io;
+    if (try lease_test.isHelper(alloc, "dedupe")) {
+        try dedupeLeaseHelper(alloc, io);
+        return;
+    }
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", alloc);
+    var store: Store = .init(alloc, io, root);
+    try store.ensure();
+    const checkout = try Io.Dir.path.join(alloc, &.{ root, "checkout" });
+    try Io.Dir.cwd().createDirPath(io, checkout);
+    const key_a = try Store.keyFor(alloc, "/work/interrupted-a");
+    const key_b = try Store.keyFor(alloc, "/work/interrupted-b");
+    try writeRecord(&store, key_a, checkout);
+    try writeRecord(&store, key_b, checkout);
+    const path_a = try writeCacheFile(&store, alloc, key_a, "o/aaaa/one", "interrupt-bytes");
+    const path_b = try writeCacheFile(&store, alloc, key_b, "o/bbbb/two", "interrupt-bytes");
+
+    var child = try spawnDedupeHelper(alloc, io, test_name, root, key_a);
+    defer child.kill(io);
+    try testing.expectEqualStrings("ready", try lease_test.readLine(alloc, io, &child));
+    lease_test.interrupt(io, &child);
+
+    const stats = try run(&store, alloc, .{});
+    try testing.expectEqual(@as(usize, 0), stats.busy);
+    try testing.expectEqual(@as(u64, 1), stats.groups_linked);
+    const stat_a = try Io.Dir.cwd().statFile(io, path_a, .{});
+    const stat_b = try Io.Dir.cwd().statFile(io, path_b, .{});
+    try testing.expectEqual(stat_a.inode, stat_b.inode);
 }

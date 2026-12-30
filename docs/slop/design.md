@@ -60,6 +60,8 @@ and `tmp/`.
   different bytes in `hello` and `hello_zcu.o` because debug information
   embeds the build path. Only files whose size appears at least twice are
   hashed; identical files are hardlinked through `store/v1/<xx>/<blake3>`.
+  `shed dedupe` takes each included checkout lease exclusively in nonblocking
+  mode and holds it through the final rename. It skips busy caches.
 - `z/` ZIR files are never copied or linked. Zig rewrites them in place and
   the header records the source file's inode and mtime, so another checkout
   always misses.
@@ -148,6 +150,12 @@ Measured on the host on 2026-12-28 (Zig 0.17.1, aarch64-linux, btrfs):
   would poison later hits. `z/` is never promoted. Cleanup chmods the mode-000
   overlay `work/work` directory before deleting the run; `shed gc` removes
   runs older than one day.
+- A new run writes `tool_id` and takes `lease.lock` shared before an atomic
+  rename publishes the directory. It also takes shared leases on the shared
+  layer and its tool layer. These leases stay held through unmount, promotion,
+  and run cleanup. Global collection takes the leases exclusively in
+  nonblocking mode. Runs with missing or invalid metadata stay untouched, so
+  mixed old and new binaries fail closed.
 - Real concurrency check with the overlay: another process held an exclusive
   flock on the lower shared `h/2560...` and `h/ef36...`. Two concurrent
   `shed zig build test` runs in two checkouts both exited 0 in 13.58s total;
