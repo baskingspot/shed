@@ -176,7 +176,7 @@ pub fn main(init: std.process.Init) !u8 {
 
     const cwd = std.process.currentPathAlloc(io, alloc) catch ".";
     const self_exe = std.process.executablePathAlloc(io, alloc) catch null;
-    const palette = term.Palette.detect(.auto, io, .stdout(), init.environ_map);
+    const palette: term.Palette = .detect(.auto, io, .stdout(), init.environ_map);
 
     const ctx: Context = .{
         .io = io,
