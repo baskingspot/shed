@@ -497,12 +497,14 @@ fn ensureLayoutWith(
     try cwd.createDirPath(io, p.tools);
     try cwd.createDirPath(io, p.runs);
     try cwd.createDirPath(io, p.view);
-    try cwd.createDirPath(io, p.shared_o);
-    try cwd.createDirPath(io, p.shared_p);
 
     const shared_marker = try Io.Dir.path.join(alloc, &.{ p.shared, seed_marker_name });
     const tool_dir = try Io.Dir.path.join(alloc, &.{ p.tools, tool_id });
     const tool_marker = try Io.Dir.path.join(alloc, &.{ tool_dir, seed_marker_name });
+    if (tree.exists(io, shared_marker)) {
+        try cwd.createDirPath(io, p.shared_o);
+        try cwd.createDirPath(io, p.shared_p);
+    }
     if (tree.exists(io, tool_marker)) try ensureToolDirs(alloc, io, tool_dir);
     if (tree.exists(io, shared_marker) and tree.exists(io, tool_marker)) return;
 
