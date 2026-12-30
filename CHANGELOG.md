@@ -5,6 +5,8 @@ All notable changes to shed are recorded here. The format follows
 
 ## [Unreleased]
 
+## [0.1.0] - 2026-12-30
+
 ### Added
 
 - `shed zig` mounts a private overlay view of Zig's global cache under `$SHED_CACHE_DIR/global/v2` on Linux, so concurrent builds share compiled global-cache outputs without waiting on manifest locks. `SHED_GLOBAL_CACHE=off` disables it. Each new Zig binary starts with empty tool layers, so its first build is cold. shed has its own package cache shared by every Zig; the first build that needs a package downloads it even if `~/.cache/zig` already has it. Promotion falls back to a byte copy when reflink is unsupported. `shed zig env` reports the view path without taking a checkout lease.
