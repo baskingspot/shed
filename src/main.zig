@@ -482,14 +482,14 @@ fn runGc(ctx: Context, rest: []const []const u8, stdout: *Io.Writer, stderr: *Io
 fn writeGlobalResult(
     out: *Io.Writer,
     budget: u64,
-    global: gc.GlobalStats,
+    global_stats: gc.GlobalStats,
     dry_run: bool,
 ) !void {
     var used_buf: [32]u8 = undefined;
-    const used_text = try formatSize(&used_buf, global.bytes);
+    const used_text = try formatSize(&used_buf, global_stats.bytes);
     var budget_buf: [32]u8 = undefined;
     const budget_text = try formatSize(&budget_buf, budget);
-    switch (global.state) {
+    switch (global_stats.state) {
         .disabled => {},
         .kept => try out.print("global: {s} of {s} apparent\n", .{
             used_text,
@@ -504,8 +504,11 @@ fn writeGlobalResult(
             .{ used_text, budget_text },
         ),
         .busy => {
-            const reason = if (global.reason.len > 0) global.reason else "a build is running";
-            if (global.bytes == 0) {
+            const reason = if (global_stats.reason.len > 0)
+                global_stats.reason
+            else
+                "a build is running";
+            if (global_stats.bytes == 0) {
                 try out.print("global: not collected: {s}\n", .{reason});
             } else {
                 try out.print("global: {s} of {s} apparent, not collected: {s}\n", .{
@@ -516,8 +519,11 @@ fn writeGlobalResult(
             }
         },
         .failed => {
-            const reason = if (global.reason.len > 0) global.reason else "global collection failed";
-            if (global.bytes == 0) {
+            const reason = if (global_stats.reason.len > 0)
+                global_stats.reason
+            else
+                "global collection failed";
+            if (global_stats.bytes == 0) {
                 try out.print("global: not collected: {s}\n", .{reason});
             } else {
                 try out.print("global: {s} of {s} apparent, not collected: {s}\n", .{
@@ -528,13 +534,13 @@ fn writeGlobalResult(
             }
         },
     }
-    if (global.trash_entries > 0) {
+    if (global_stats.trash_entries > 0) {
         var trash_buf: [32]u8 = undefined;
-        const trash_text = try formatSize(&trash_buf, global.trash_bytes);
+        const trash_text = try formatSize(&trash_buf, global_stats.trash_bytes);
         try out.print("global trash: {s} {d} entr{s}, {s} apparent\n", .{
             if (dry_run) "would recover" else "recovered",
-            global.trash_entries,
-            if (global.trash_entries == 1) "y" else "ies",
+            global_stats.trash_entries,
+            if (global_stats.trash_entries == 1) "y" else "ies",
             trash_text,
         });
     }

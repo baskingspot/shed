@@ -1638,6 +1638,7 @@ test "stale runs are removed and mode-000 work dirs are cleaned" {
     try Io.Dir.cwd().createDirPath(io, old_nested);
     try Io.Dir.cwd().setFilePermissions(io, old_nested, .fromMode(0o000), .{});
     try writeRunLease(alloc, io, old_run);
+    try writeRel(alloc, io, old_run, "upper/output", "stale");
     const young_run = try Io.Dir.path.join(alloc, &.{ p.runs, "youngrun" });
     const young_work = try Io.Dir.path.join(alloc, &.{ young_run, "work" });
     const young_nested = try Io.Dir.path.join(alloc, &.{ young_work, "work" });
@@ -1663,7 +1664,7 @@ test "stale runs are removed and mode-000 work dirs are cleaned" {
     });
     const dry = try cleanStaleRunsWithOptions(&store, alloc, io, now, .{ .dry_run = true });
     try testing.expectEqual(@as(usize, 1), dry.count);
-    try testing.expect(dry.bytes > 0);
+    try testing.expectEqual(@as(u64, 5), dry.bytes);
     try testing.expect(tree.exists(io, old_run));
     try testing.expect(tree.exists(io, young_run));
     const nested_stat = try Io.Dir.cwd().statFile(io, old_nested, .{});

@@ -122,7 +122,7 @@ pub fn collect(store: *Store, alloc: Allocator, opts: Options, now_ns: i64) !Sta
         .{ .dry_run = opts.dry_run },
     ) catch |err| blk: {
         log.debug("stale run cleanup failed: {t}", .{err});
-        break :blk .{};
+        break :blk global.StaleRunStats{ .count = 0, .bytes = 0 };
     };
 
     const keys = try store.listKeys(alloc);
