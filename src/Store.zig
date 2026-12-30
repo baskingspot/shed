@@ -12,10 +12,10 @@
 //! worktrees/v1/<checkout digest>/record.json
 //! worktrees/v1/<checkout digest>/lease.lock
 //! store/v1/<xx>/<blake3>               hardlink blobs shared across caches
-//! global/v1/shared/{o,p}               shared global-cache outputs and packages
-//! global/v1/tools/<id>/{h,z,b}         global-cache layers per real zig binary
-//! global/v1/runs/<random>/{upper,work} one invocation's overlay upper layer
-//! global/v1/view                       fixed mountpoint for the overlay view
+//! global/v2/shared/{o,p}               shared global-cache outputs and packages
+//! global/v2/tools/<id>/{h,z,b}         global-cache layers per real zig binary
+//! global/v2/runs/<random>/{upper,work} one invocation's overlay upper layer
+//! global/v2/view                       fixed mountpoint for the overlay view
 //! ```
 //!
 //! A build holds `lease.lock` shared for its whole run; the collector takes

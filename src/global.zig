@@ -8,7 +8,7 @@
 //! layer, with compiled outputs and package tarballs promoted back to a shared
 //! store after the build.
 //!
-//! Layout under `$SHED_CACHE_DIR/global/v1`:
+//! Layout under `$SHED_CACHE_DIR/global/v2`:
 //!
 //! ```text
 //! shared/o/             compiled outputs shared by all views
@@ -45,7 +45,9 @@
 //! exist before an atomic rename publishes it under `runs/`. The run and layer
 //! leases stay held through unmount and promotion. Cleanup takes the run lease
 //! exclusively without waiting. Runs without valid metadata stay untouched,
-//! because an older shed binary can still own them.
+//! because an older shed binary can still own them. Collection never traverses
+//! `global/v1`. A `.no-legacy-seed` marker at the v2 root starts every missing
+//! layout empty, including a layout for a new compiler path.
 
 const std = @import("std");
 const ascii = std.ascii;
@@ -68,6 +70,7 @@ const reflink_ioctl: u32 = 0x40049409;
 pub const stale_run_ns: i64 = 24 * 60 * 60 * 1_000_000_000;
 pub const run_lease_name = "lease.lock";
 pub const run_tool_id_name = "tool_id";
+pub const retention_marker_name = ".no-legacy-seed";
 const run_temp_prefix = ".tmp-";
 const coordination_name = ".coordination";
 const leases_name = ".leases";
@@ -115,7 +118,7 @@ pub const Paths = struct {
 };
 
 pub fn paths(alloc: Allocator, store: *const Store) !Paths {
-    const root = try Io.Dir.path.join(alloc, &.{ store.root, "global", "v1" });
+    const root = try Io.Dir.path.join(alloc, &.{ store.root, "global", "v2" });
     const shared = try Io.Dir.path.join(alloc, &.{ root, "shared" });
     const shared_o = try Io.Dir.path.join(alloc, &.{ shared, "o" });
     const shared_p = try Io.Dir.path.join(alloc, &.{ shared, "p" });
@@ -493,6 +496,10 @@ fn ensureLayoutWith(
     const tool_marker = try Io.Dir.path.join(alloc, &.{ tool_dir, seed_marker_name });
     if (tree.exists(io, shared_marker) and tree.exists(io, tool_marker)) return;
 
+    var effective_options = options;
+    const retention_marker = try Io.Dir.path.join(alloc, &.{ p.root, retention_marker_name });
+    effective_options.skip_legacy = options.skip_legacy or tree.exists(io, retention_marker);
+
     const lock_path = try Io.Dir.path.join(alloc, &.{ p.root, ".seed.lock" });
     const lock = try cwd.createFile(io, lock_path, .{
         .read = true,
@@ -505,11 +512,11 @@ fn ensureLayoutWith(
     }
 
     if (!tree.exists(io, shared_marker)) {
-        try seedShared(alloc, io, legacy, p, options);
+        try seedShared(alloc, io, legacy, p, effective_options);
         try writeMarker(io, shared_marker);
     }
     if (!tree.exists(io, tool_marker)) {
-        try seedTool(alloc, io, legacy, p.tools, tool_dir, tool_marker, options);
+        try seedTool(alloc, io, legacy, p.tools, tool_dir, tool_marker, effective_options);
     }
 }
 
@@ -543,7 +550,7 @@ fn seedShared(
         const tmp = try Io.Dir.path.join(alloc, &.{ p.shared, tmp_name });
         try cwd.createDirPath(io, tmp);
         temps[i] = tmp;
-        if (cold) continue;
+        if (cold or options.skip_legacy) continue;
         const src = try Io.Dir.path.join(alloc, &.{ legacy, name });
         if (!tree.exists(io, src)) continue;
         var tree_options = options;
@@ -610,7 +617,7 @@ fn seedTool(
     h_options.skip_timestamp = true;
     h_options.skip_hidden = true;
     const legacy_h = try Io.Dir.path.join(alloc, &.{ legacy, "h" });
-    if (tree.exists(io, legacy_h)) {
+    if (!options.skip_legacy and tree.exists(io, legacy_h)) {
         copyTreeReflink(alloc, io, legacy_h, tmp_h, h_options) catch |err| switch (err) {
             error.ReflinkUnsupported => cold = true,
             else => return err,
@@ -619,7 +626,7 @@ fn seedTool(
     var z_options = options;
     z_options.skip_hidden = true;
     const legacy_z = try Io.Dir.path.join(alloc, &.{ legacy, "z" });
-    if (!cold and tree.exists(io, legacy_z)) {
+    if (!cold and !options.skip_legacy and tree.exists(io, legacy_z)) {
         copyTreeReflink(alloc, io, legacy_z, tmp_z, z_options) catch |err| switch (err) {
             error.ReflinkUnsupported => cold = true,
             else => return err,
@@ -661,6 +668,8 @@ fn writeMarker(io: Io, path: []const u8) !void {
 const CopyOptions = struct {
     /// Seed copies fail with ReflinkUnsupported instead of copying bytes.
     require_reflink: bool = false,
+    /// A retention tombstone starts every missing layout empty.
+    skip_legacy: bool = false,
     clone: CloneFn = kernelClone,
     clone_ctx: ?*anyopaque = null,
     skip_timestamp: bool = false,
@@ -1204,6 +1213,36 @@ test "seed starts cold when reflink is unsupported and does not reseed" {
     try ensureLayoutWith(alloc, io, &fx.store, fx.legacy, fx.tool_id, testSeedPolicy());
     try testing.expect(!try pathExists(alloc, io, fx.p.shared_o, "digest123/file"));
     try testing.expect(!try pathExists(alloc, io, tool_dir, "h/abcdef0123456789"));
+}
+
+test "retention marker starts new tool layouts without legacy seed" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const alloc = arena_state.allocator();
+    const io = testing.io;
+    var fx: SeedFixture = try .init(alloc, io);
+    defer fx.deinit();
+    try Io.Dir.cwd().createDirPath(io, fx.p.root);
+    const retention = try Io.Dir.path.join(alloc, &.{ fx.p.root, retention_marker_name });
+    try writeMarker(io, retention);
+
+    // Any legacy read fails this test. Two tool ids prove that retention of
+    // one compiler cannot restore evicted bytes through another compiler.
+    const policy: CopyOptions = .{ .require_reflink = true, .clone = testInputOutputClone };
+    const second_tool = try Store.keyFor(alloc, "/other/zig/bin/zig");
+    for ([_][]const u8{ fx.tool_id, second_tool }) |id| {
+        try ensureLayoutWith(alloc, io, &fx.store, fx.legacy, id, policy);
+        const tool_dir = try Io.Dir.path.join(alloc, &.{ fx.p.tools, id });
+        try testing.expect(try pathExists(alloc, io, tool_dir, seed_marker_name));
+        try testing.expect(!try pathExists(alloc, io, tool_dir, "h/abcdef0123456789"));
+        try testing.expect(!try pathExists(alloc, io, tool_dir, "z/zirfile"));
+        try testing.expect(tree.exists(io, try Io.Dir.path.join(alloc, &.{ tool_dir, "b" })));
+    }
+    try testing.expect(try pathExists(alloc, io, fx.p.shared, seed_marker_name));
+    try testing.expect(!try pathExists(alloc, io, fx.p.shared_o, "digest123/file"));
+    try testing.expect(!try pathExists(alloc, io, fx.p.shared_p, "pkg.tar.gz"));
+    try testing.expect(tree.exists(io, fx.p.shared_o));
+    try testing.expect(tree.exists(io, fx.p.shared_p));
 }
 
 test "seed uses reflink clones and leaves no temp dirs" {

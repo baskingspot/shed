@@ -120,7 +120,7 @@ Measured on the host on 2026-12-28 (Zig 0.17.1, aarch64-linux, btrfs):
   compiled concurrently and each stored its own 4.0 MiB `o/2d87...`. The
   outputs had different sha256 hashes because the global-cache path is
   embedded in debug info, so content hardlinks would not dedupe them.
-- Overlay layout: `global/v1/shared/{o,p}` and `global/v1/tools/<id>/{h,z,b}`
+- Overlay layout: `global/v2/shared/{o,p}` and `global/v2/tools/<id>/{h,z,b}`
   are seeded once from the legacy global cache with `FICLONE` only; when
   reflink is unsupported they start with a valid empty layout instead of
   copying bytes. Real IO failures propagate. Promotion still clones when
@@ -130,7 +130,7 @@ Measured on the host on 2026-12-28 (Zig 0.17.1, aarch64-linux, btrfs):
   the zig executable. `h` and `z` are seeded; `b` starts empty because builtin
   content differs across toolchains.
 - Each invocation creates `runs/<random>/{upper,work}` and mounts an overlay
-  at the fixed `global/v1/view` inside a private user and mount namespace
+  at the fixed `global/v2/view` inside a private user and mount namespace
   using `std.os.linux.unshare`/`mount` syscalls (`CLONE_NEWUSER`, uid/gid
   maps, `CLONE_NEWNS`, `MS_REC|MS_PRIVATE`, mount option `userxattr`). The
   child gets `ZIG_GLOBAL_CACHE_DIR` set to that one fixed path for every
@@ -155,7 +155,9 @@ Measured on the host on 2026-12-28 (Zig 0.17.1, aarch64-linux, btrfs):
   layer and its tool layer. These leases stay held through unmount, promotion,
   and run cleanup. Global collection takes the leases exclusively in
   nonblocking mode. Runs with missing or invalid metadata stay untouched, so
-  mixed old and new binaries fail closed.
+  mixed old and new binaries fail closed. Collection does not traverse the
+  legacy `global/v1` layout. A `.no-legacy-seed` marker starts every missing
+  layout empty after eviction, including a layout for a new compiler path.
 - Real concurrency check with the overlay: another process held an exclusive
   flock on the lower shared `h/2560...` and `h/ef36...`. Two concurrent
   `shed zig build test` runs in two checkouts both exited 0 in 13.58s total;
@@ -181,7 +183,7 @@ Measured on the host on 2026-12-28 (Zig 0.17.1, aarch64-linux, btrfs):
   shared global cache. The overlay promotes whole `o/<digest>` directories;
   a crash can leave a partial upper layer under `runs/`, which `shed gc`
   removes after a day.
-- `shed status` reports apparent bytes for `global/v1` shared/tools/runs and
+- `shed status` reports apparent bytes for `global/v2` shared/tools/runs and
   `store/v1` even with no worktree caches. `shed gc` budgets worktree caches
   only; global and store bytes are not counted. `SHED_DISABLE=1` bypasses the
   wrapper and runs the real `zig`.
