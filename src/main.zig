@@ -100,7 +100,8 @@ const dedupe_help =
     \\Usage: shed dedupe [options]
     \\
     \\Compare output files that share a size, and hardlink identical contents
-    \\through the store. Incremental caches and caches in use are skipped.
+    \\through the store. Incremental caches and caches in use are skipped. A
+    \\build in a checkout being processed waits until dedupe finishes.
     \\
     \\Options:
     \\  -n, --dry-run  Report what would be linked
@@ -426,7 +427,7 @@ fn runGc(ctx: Context, rest: []const []const u8, stdout: *Io.Writer, stderr: *Io
         var size_buf: [32]u8 = undefined;
         const size_text = try formatSize(&size_buf, stats.trash_bytes);
         try stdout.print("trash: {s} {d} entr{s}, {s} apparent\n", .{
-            if (opts.dry_run) "would recover" else "recovered",
+            if (opts.dry_run) "would remove" else "removed",
             stats.trash_entries,
             if (stats.trash_entries == 1) "y" else "ies",
             size_text,
@@ -436,7 +437,7 @@ fn runGc(ctx: Context, rest: []const []const u8, stdout: *Io.Writer, stderr: *Io
     if (stats.removals.len == 0) {
         var remain_buf: [32]u8 = undefined;
         const remain_size = try formatSize(&remain_buf, stats.remaining_bytes);
-        try stdout.print("worktrees: nothing to collect, {d} cache{s}, {s} apparent\n", .{
+        try stdout.print("worktrees: nothing to collect, {d} cache{s}, {s} apparent", .{
             stats.remaining_count,
             if (stats.remaining_count == 1) "" else "s",
             remain_size,
@@ -447,7 +448,7 @@ fn runGc(ctx: Context, rest: []const []const u8, stdout: *Io.Writer, stderr: *Io
         var remain_buf: [32]u8 = undefined;
         const remain_size = try formatSize(&remain_buf, stats.remaining_bytes);
         try stdout.print(
-            "worktrees: {s} {d} cache{s}, {s} apparent; kept {d} cache{s}, {s} apparent\n",
+            "worktrees: {s} {d} cache{s}, {s} apparent; kept {d} cache{s}, {s} apparent",
             .{
                 verb,
                 stats.removals.len,
@@ -459,6 +460,14 @@ fn runGc(ctx: Context, rest: []const []const u8, stdout: *Io.Writer, stderr: *Io
             },
         );
     }
+    if (opts.max_size > 0) {
+        var budget_buf: [32]u8 = undefined;
+        const budget_text = try formatSize(&budget_buf, opts.max_size);
+        try stdout.print(" of {s} budget", .{budget_text});
+    } else {
+        try stdout.writeAll("; budget disabled");
+    }
+    try stdout.writeByte('\n');
     if (stats.busy > 0) {
         try stdout.print("skipped {d} cache{s} in use\n", .{
             stats.busy,
@@ -475,8 +484,11 @@ fn runGc(ctx: Context, rest: []const []const u8, stdout: *Io.Writer, stderr: *Io
             size_text,
         });
     }
-    try writeBudgetScope(stdout, opts.max_size, opts.global_max_size);
-    return 0;
+    return gcExitCode(stats.global);
+}
+
+fn gcExitCode(global_stats: gc.GlobalStats) u8 {
+    return if (global_stats.state == .failed) 1 else 0;
 }
 
 fn writeGlobalResult(
@@ -538,7 +550,7 @@ fn writeGlobalResult(
         var trash_buf: [32]u8 = undefined;
         const trash_text = try formatSize(&trash_buf, global_stats.trash_bytes);
         try out.print("global trash: {s} {d} entr{s}, {s} apparent\n", .{
-            if (dry_run) "would recover" else "recovered",
+            if (dry_run) "would remove" else "removed",
             global_stats.trash_entries,
             if (global_stats.trash_entries == 1) "y" else "ies",
             trash_text,
@@ -561,24 +573,6 @@ fn writeCandidate(
         target,
         reason,
     });
-}
-
-fn writeBudgetScope(out: *Io.Writer, max_size: u64, global_max_size: u64) !void {
-    if (max_size == 0) {
-        try out.writeAll("budget: disabled; worktree caches only\n");
-    } else {
-        var size_buf: [32]u8 = undefined;
-        const size_text = try formatSize(&size_buf, max_size);
-        try out.print("budget: {s} worktree caches\n", .{size_text});
-    }
-    if (global_max_size > 0) {
-        var size_buf: [32]u8 = undefined;
-        const size_text = try formatSize(&size_buf, global_max_size);
-        try out.print(
-            "global budget: {s} outputs and tool layers; packages, runs and store excluded\n",
-            .{size_text},
-        );
-    }
 }
 
 fn runDedupe(ctx: Context, rest: []const []const u8, stdout: *Io.Writer, stderr: *Io.Writer) !u8 {
@@ -876,8 +870,10 @@ fn writeSpaceSummary(
 ) !void {
     const alloc = ctx.alloc;
     const p = try global.paths(alloc, store);
-    const shared = try tree.statusSize(alloc, ctx.io, p.shared);
     const shared_o = try tree.statusSize(alloc, ctx.io, p.shared_o);
+    const shared_p = try tree.statusSize(alloc, ctx.io, p.shared_p);
+    const shared_bytes = shared_o.bytes +| shared_p.bytes;
+    const shared_complete = shared_o.complete and shared_p.complete;
     const tools = try tree.statusSize(alloc, ctx.io, p.tools);
     const runs = try tree.statusSize(alloc, ctx.io, p.runs);
     const trash_path = try Io.Dir.path.join(alloc, &.{ p.root, ".trash" });
@@ -885,7 +881,7 @@ fn writeSpaceSummary(
     const trash = try tree.statusSize(alloc, ctx.io, trash_path);
     const store_dir = try store.storeDir(alloc);
     const store_bytes = try tree.statusSize(alloc, ctx.io, store_dir);
-    const global_incomplete = !shared.complete or !tools.complete or !runs.complete or
+    const global_incomplete = !shared_complete or !tools.complete or !runs.complete or
         (trash_present and !trash.complete);
 
     var shared_buf: [32]u8 = undefined;
@@ -894,7 +890,7 @@ fn writeSpaceSummary(
     var store_buf: [32]u8 = undefined;
     try ctx.palette.paint(out, .bold, "global apparent:");
     try out.print(" shared {s}, tools {s}, runs {s}", .{
-        try formatSize(&shared_buf, shared.bytes),
+        try formatSize(&shared_buf, shared_bytes),
         try formatSize(&tools_buf, tools.bytes),
         try formatSize(&runs_buf, runs.bytes),
     });
@@ -1169,7 +1165,7 @@ test "gc --dry-run reports a gone checkout" {
     try testing.expect(std.mem.find(
         u8,
         out_writer.buffered(),
-        "budget: 20 GiB worktree caches\n",
+        "apparent of 20 GiB budget\n",
     ) != null);
     try testing.expect(std.mem.find(
         u8,
@@ -1420,25 +1416,16 @@ test "global result lines report aggregate state and reason" {
     }, true);
     try testing.expectEqualStrings(
         "global: would reset outputs and tool layers, 74 GiB of 40 GiB apparent\n" ++
-            "global trash: would recover 2 entries, 1 KiB apparent\n",
+            "global trash: would remove 2 entries, 1 KiB apparent\n",
         reset.buffered(),
     );
 }
 
-test "global budget line is hidden when collection budget is off" {
-    var off_buf: [256]u8 = undefined;
-    var off: Io.Writer = .fixed(&off_buf);
-    try writeBudgetScope(&off, 20 * 1024 * 1024 * 1024, 0);
-    try testing.expectEqualStrings("budget: 20 GiB worktree caches\n", off.buffered());
-
-    var on_buf: [512]u8 = undefined;
-    var on: Io.Writer = .fixed(&on_buf);
-    try writeBudgetScope(&on, 20 * 1024 * 1024 * 1024, 40 * 1024 * 1024 * 1024);
-    try testing.expect(std.mem.find(
-        u8,
-        on.buffered(),
-        "global budget: 40 GiB outputs and tool layers; packages, runs and store excluded\n",
-    ) != null);
+test "gc exit code is nonzero only when global collection failed" {
+    try testing.expectEqual(@as(u8, 0), gcExitCode(.{ .state = .disabled }));
+    try testing.expectEqual(@as(u8, 0), gcExitCode(.{ .state = .kept }));
+    try testing.expectEqual(@as(u8, 0), gcExitCode(.{ .state = .busy }));
+    try testing.expectEqual(@as(u8, 1), gcExitCode(.{ .state = .failed }));
 }
 
 fn writeTestFile(

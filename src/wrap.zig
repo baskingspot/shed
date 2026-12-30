@@ -422,12 +422,28 @@ fn maybeSweep(
     const sweep_lock = (store.tryAcquireSweepLock(alloc) catch return) orelse return;
     defer store.unlockFile(sweep_lock);
 
-    _ = gc.collect(store, alloc, .{
+    const stats = gc.collect(store, alloc, .{
         .idle_days = policy.idle_days,
         .max_size = policy.max_size,
         .global_max_size = policy.global_max_size,
     }, now_ns) catch return;
     store.markSwept() catch |err| log.debug("sweep stamp was not written: {t}", .{err});
+    if (stats.global.state == .reset) {
+        writeGlobalResetNotice(out, stats.global.bytes, policy.global_max_size);
+    }
+}
+
+fn writeGlobalResetNotice(out: *Io.Writer, used: u64, budget: u64) void {
+    var used_buf: [32]u8 = undefined;
+    var used_writer: Io.Writer = .fixed(&used_buf);
+    units.writeSize(&used_writer, used) catch return;
+    var budget_buf: [32]u8 = undefined;
+    var budget_writer: Io.Writer = .fixed(&budget_buf);
+    units.writeSize(&budget_writer, budget) catch return;
+    out.print(
+        "shed: reset global cache ({s} apparent over {s} budget); this build starts cold\n",
+        .{ used_writer.buffered(), budget_writer.buffered() },
+    ) catch |err| log.debug("global reset notice failed: {t}", .{err});
 }
 
 fn repoId(alloc: Allocator, io: Io, root: []const u8) ?[]const u8 {
@@ -1054,6 +1070,16 @@ test "wrap unshares hardlinked outputs before an incremental build" {
     try testing.expectEqual(@as(u32, 1), after.nlink);
     const rec = store.readRecord(alloc, key) orelse return error.TestUnexpectedResult;
     try testing.expect(rec.incremental);
+}
+
+test "global reset notice is one stderr line" {
+    var buf: [256]u8 = undefined;
+    var out: Io.Writer = .fixed(&buf);
+    writeGlobalResetNotice(&out, 74 * 1024 * 1024 * 1024, 40 * 1024 * 1024 * 1024);
+    try testing.expectEqualStrings(
+        "shed: reset global cache (74 GiB apparent over 40 GiB budget); this build starts cold\n",
+        out.buffered(),
+    );
 }
 
 test "policy reads the environment" {
