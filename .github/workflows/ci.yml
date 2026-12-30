@@ -12,6 +12,20 @@ jobs:
   ci:
     permissions:
       contents: read
-    uses: baskingspot/gh-actions/.github/workflows/ci.yml@e3157bc7b346f2d2c7cb6ba59cb7b24c8b7fe6a0 # v0.17.0
+    uses: baskingspot/gh-actions/.github/workflows/ci.yml@c38f71100c8e98afee1090e09f984c3f3dc33b4f # v0.19.0
     secrets:
       CACHIX_AUTH_TOKEN: ${{ secrets.CACHIX_AUTH_TOKEN }}
+
+  # Deploys the docs Worker after CI passes on main. It stays skipped until
+  # Terraform in baskingspot/site has registered the site, which sets the
+  # variable and the secret.
+  deploy:
+    needs: ci
+    if: github.ref == 'refs/heads/main' && vars.CLOUDFLARE_ACCOUNT_ID != ''
+    permissions:
+      contents: read
+    uses: baskingspot/gh-actions/.github/workflows/deploy-docs.yml@c38f71100c8e98afee1090e09f984c3f3dc33b4f # v0.19.0
+    with:
+      account-id: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
+    secrets:
+      CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}

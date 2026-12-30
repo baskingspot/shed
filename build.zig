@@ -39,6 +39,47 @@ pub fn build(b: *std.Build) void {
     const run_step = b.step("run", "Run shed");
     run_step.dependOn(&run_cmd.step);
 
+    // Keep the command reference explicit so installs only install the binary.
+    const gen_reference = b.addExecutable(.{
+        .name = "gen_reference",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("build_reference.zig"),
+            .target = target,
+            .optimize = .fast,
+        }),
+    });
+    const run_gen = b.addRunArtifact(gen_reference);
+
+    const top_help = b.addRunArtifact(exe);
+    top_help.addArg("--help");
+    run_gen.addArg("shed");
+    run_gen.addFileArg(top_help.captureStdOut(.{}));
+
+    const help_commands = [_][]const u8{
+        "zig",
+        "status",
+        "gc",
+        "dedupe",
+        "setup",
+        "version",
+        "help",
+    };
+    for (help_commands) |command| {
+        const help_run = b.addRunArtifact(exe);
+        help_run.addArgs(&.{ "help", command });
+        run_gen.addArg(b.fmt("shed {s}", .{command}));
+        run_gen.addFileArg(help_run.captureStdOut(.{}));
+    }
+
+    const reference_file = run_gen.addOutputFileArg("reference.md");
+    const update_reference = b.addUpdateSourceFiles();
+    update_reference.addCopyFileToSource(reference_file, "docs/content/reference.md");
+    const reference_step = b.step(
+        "reference",
+        "Regenerate docs/content/reference.md from shed's command help",
+    );
+    reference_step.dependOn(&update_reference.step);
+
     // testingx is lazy: only this build's tests use the runner. The first
     // configure pass returns null, and the build runner fetches it and reruns
     // this script.
@@ -66,7 +107,7 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&run_tests.step);
 
     const fmt_check = b.addFmt(.{
-        .paths = b.pathList(&.{ "src", "build.zig", "build.zig.zon" }),
+        .paths = b.pathList(&.{ "src", "build.zig", "build.zig.zon", "build_reference.zig" }),
         .check = true,
     });
     test_step.dependOn(&fmt_check.step);

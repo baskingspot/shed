@@ -42,11 +42,11 @@ nix-hash:
 lint:
     ziglint
     baskingspot-lint src
-    ziglint fmt --check src build.zig
+    ziglint fmt --check src build.zig build_reference.zig
     shellcheck test/*.sh
     shfmt -d test
     nix fmt -- --ci
-    oxfmt --check README.md AGENTS.md CHANGELOG.md .github
+    oxfmt --check README.md AGENTS.md CHANGELOG.md docs/content docs/config.toml wrangler.jsonc .github
     actionlint
     zizmor .
     just --fmt --check
@@ -54,15 +54,35 @@ lint:
 [doc("Format everything lint checks")]
 [group("lint")]
 fmt:
-    ziglint fmt src build.zig
+    ziglint fmt src build.zig build_reference.zig
     shfmt -w test
     nix fmt
-    oxfmt README.md AGENTS.md CHANGELOG.md .github
+    oxfmt README.md AGENTS.md CHANGELOG.md docs/content docs/config.toml wrangler.jsonc .github
     just --fmt
 
-[doc("Everything CI runs")]
+[doc("Regenerate docs/content/reference.md from shed's command help")]
+[group("docs")]
+reference:
+    zig build reference
+
+[doc("Build the site into zig-out/site/shed/: the guide, the command reference, and the changelog")]
+[group("docs")]
+doc: reference
+    baskingspot-docs build shed
+
+[doc("Edit the guide with live reload (http://127.0.0.1:1111)")]
+[group("docs")]
+guide: reference
+    baskingspot-docs serve shed
+
+[doc("Deploy the rendered docs to Cloudflare as an assets-only Worker (config in wrangler.jsonc). Needs CLOUDFLARE_API_TOKEN in the environment, plus CLOUDFLARE_ACCOUNT_ID if the token can see more than one account")]
+[group("docs")]
+doc-deploy: doc
+    wrangler deploy
+
+[doc("Everything CI runs: the tests, the Nix package, the lint, and the docs build")]
 [group("ci")]
-ci: test package lint
+ci: test package lint doc
 
 [doc("Build one release target into the prefix DIR, so the program lands in DIR/bin. The shared release workflow bundles it: the archive name and layout are the org's, not this repo's")]
 [group("release")]

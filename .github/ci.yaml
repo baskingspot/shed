@@ -2,6 +2,7 @@ jobs:
   - recipe: test
   - recipe: package
   - recipe: lint
+  - recipe: doc
   - recipe: test
     runners: [ubuntu-26.04-arm]
   - recipe: test

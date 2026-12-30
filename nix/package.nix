@@ -28,6 +28,7 @@ zigPackage {
     fileset = lib.fileset.unions [
       ../build.zig
       ../build.zig.zon
+      ../build_reference.zig
       ../src
     ];
   };

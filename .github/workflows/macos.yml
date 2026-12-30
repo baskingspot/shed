@@ -17,7 +17,7 @@ jobs:
   macos:
     permissions:
       contents: read
-    uses: baskingspot/gh-actions/.github/workflows/ci.yml@e3157bc7b346f2d2c7cb6ba59cb7b24c8b7fe6a0 # v0.17.0
+    uses: baskingspot/gh-actions/.github/workflows/ci.yml@c38f71100c8e98afee1090e09f984c3f3dc33b4f # v0.19.0
     with:
       macos: true
     secrets:
