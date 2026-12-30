@@ -722,8 +722,13 @@ test "a busy shared layer protects output candidates" {
     var store = try testStore(alloc, io, root);
     const p = try testLayout(alloc, io, &store);
     try makeOutput(alloc, io, p, "aa", "0123456789");
-    var lease = (try global.tryAcquireSharedLayerLease(alloc, &store)) orelse
-        return error.TestUnexpectedResult;
+    var lease: Store.Lease = undefined;
+    {
+        const coordination = try global.lockCoordination(alloc, &store);
+        defer store.unlockFile(coordination);
+        lease = (try global.tryAcquireSharedLayerLease(alloc, &store)) orelse
+            return error.TestUnexpectedResult;
+    }
     defer lease.release();
 
     const stats = try collect(&store, alloc, .{ .max_size = 1 });
