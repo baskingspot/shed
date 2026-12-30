@@ -132,6 +132,8 @@ make_project "$tmp/old-project"
 make_project "$tmp/new-project"
 make_project "$tmp/interrupted-project"
 make_project "$tmp/after-project"
+make_project "$tmp/mount-a"
+make_project "$tmp/mount-b"
 
 # Reuse one checkout serially across v2, v1, and v2 wrappers.
 (
@@ -210,6 +212,8 @@ pending="$v2/.trash/pending"
 mkdir -p "$pending"
 printf 'pending\n' >"$pending/blob"
 printf 'package\n' >"$v2/shared/p/package"
+"$NEW_SHED" status >"$tmp/status.log" 2>&1
+grep -q ', trash 7 B' "$tmp/status.log" || fail "status did not show pending global trash"
 env -C "$tmp/interrupted-project" PAUSE_DIR="$tmp/pause" PAUSE_NAME=interrupted \
 	SHED_ZIG="$pause_zig" "$NEW_SHED" zig build --summary all >"$tmp/interrupted.log" 2>&1 &
 interrupted_pid=$!
@@ -239,7 +243,7 @@ grep -q 'global: would reset outputs and tool layers' "$tmp/final-dry.log" ||
 	fail "dry-run did not report the aggregate reset"
 grep -q 'stale runs: would remove 1 run' "$tmp/final-dry.log" ||
 	fail "dry-run did not report the stale run"
-grep -q 'global trash: would recover 1 entry' "$tmp/final-dry.log" ||
+grep -q 'global trash: would remove 1 entry' "$tmp/final-dry.log" ||
 	fail "dry-run did not report global trash"
 
 # The quiescent reset ignores the unknown run, recovers trash, and preserves old caches.
@@ -264,6 +268,21 @@ assert_same "$tmp/dry-legacy.before" "$tmp/dry-legacy.after"
 grep -q 'global: reset outputs and tool layers' "$tmp/final-gc.log" ||
 	fail "real reset was not reported"
 
+# An existing checkout must rebuild unchanged and after an edit.
+(
+	cd "$tmp/seed-project"
+	SHED_ZIG="$REAL_ZIG" "$NEW_SHED" zig build --summary all
+) >"$tmp/existing-unchanged.log" 2>&1
+"$tmp/seed-project/zig-out/bin/fixture" >"$tmp/existing-unchanged.out" 2>&1
+grep -q fixture-ok "$tmp/existing-unchanged.out" || fail "unchanged checkout did not rebuild"
+sed -i 's/fixture-ok/fixture-edited/' "$tmp/seed-project/src/main.zig"
+(
+	cd "$tmp/seed-project"
+	SHED_ZIG="$REAL_ZIG" "$NEW_SHED" zig build --summary all
+) >"$tmp/existing-edited.log" 2>&1
+"$tmp/seed-project/zig-out/bin/fixture" >"$tmp/existing-edited.out" 2>&1
+grep -q fixture-edited "$tmp/existing-edited.out" || fail "edited checkout did not rebuild"
+
 # A new tool id starts cold. The first build misses; the second one hits.
 (
 	cd "$tmp/after-project"
@@ -286,5 +305,29 @@ snapshot "$tmp/final-v1.after" "$v1"
 snapshot "$tmp/final-legacy.after" "$legacy"
 assert_same "$tmp/dry-v1.before" "$tmp/final-v1.after"
 assert_same "$tmp/dry-legacy.before" "$tmp/final-legacy.after"
+
+# Missing directories must be recreated before either mount. One build publishes first.
+mv "$v2/tools" "$v2/tools.interrupted"
+mv "$v2/shared/o" "$v2/shared/o.interrupted"
+env -C "$tmp/mount-a" PAUSE_DIR="$tmp/pause" PAUSE_NAME=mount-a \
+	SHED_ZIG="$pause_zig" "$NEW_SHED" zig build --summary all >"$tmp/mount-a.log" 2>&1 &
+mount_a_pid=$!
+pids+=("$mount_a_pid")
+env -C "$tmp/mount-b" PAUSE_DIR="$tmp/pause" PAUSE_NAME=mount-b \
+	SHED_ZIG="$pause_zig" "$NEW_SHED" zig build --summary all >"$tmp/mount-b.log" 2>&1 &
+mount_b_pid=$!
+pids+=("$mount_b_pid")
+wait_for_file "$tmp/pause/mount-a.started"
+wait_for_file "$tmp/pause/mount-b.started"
+touch "$tmp/pause/mount-a.release"
+wait "$mount_a_pid"
+rm -f "$tmp/pause/mount-a.started"
+touch "$tmp/pause/mount-b.release"
+wait "$mount_b_pid"
+rm -f "$tmp/pause/mount-b.started"
+"$tmp/mount-a/zig-out/bin/fixture" >"$tmp/mount-a.out" 2>&1
+"$tmp/mount-b/zig-out/bin/fixture" >"$tmp/mount-b.out" 2>&1
+grep -q fixture-ok "$tmp/mount-a.out" || fail "first missing-layout build failed"
+grep -q fixture-ok "$tmp/mount-b.out" || fail "second missing-layout build failed"
 
 echo "global retention regression passed"

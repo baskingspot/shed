@@ -318,8 +318,10 @@ fn cleanTrash(
     var it = dir.iterate();
     while (try it.next(store.io)) |entry| {
         const path = try Io.Dir.path.join(alloc, &.{ trash_dir, entry.name });
-        const measured = try tree.statusSize(alloc, store.io, path);
-        if (!measured.complete) continue;
+        const measured = tree.statusSize(alloc, store.io, path) catch |err| blk: {
+            log.debug("trash entry {s} could not be measured: {t}", .{ path, err });
+            break :blk tree.StatusSize{ .bytes = 0, .complete = false };
+        };
         if (!dry_run) {
             Io.Dir.cwd().deleteTree(store.io, path) catch |err| {
                 log.debug("trash entry {s} was not removed: {t}", .{ path, err });

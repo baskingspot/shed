@@ -64,7 +64,7 @@ pub fn collect(store: *Store, alloc: Allocator, opts: Options) Stats {
     };
     var lease = maybe_lease orelse return .{
         .state = .busy,
-        .reason = "a build holds the global/v2 generation lease",
+        .reason = "a build is running",
     };
     defer lease.release();
 
@@ -123,8 +123,10 @@ pub fn recoverTrash(store: *Store, alloc: Allocator, dry_run: bool) Trash {
         };
         const entry = maybe_entry orelse break;
         const path = Io.Dir.path.join(alloc, &.{ trash_dir, entry.name }) catch continue;
-        const measured = tree.statusSize(alloc, store.io, path) catch continue;
-        if (!measured.complete) continue;
+        const measured = tree.statusSize(alloc, store.io, path) catch |err| blk: {
+            log.debug("global trash entry {s} could not be measured: {t}", .{ path, err });
+            break :blk tree.StatusSize{ .bytes = 0, .complete = false };
+        };
         if (!dry_run) {
             Io.Dir.cwd().deleteTree(store.io, path) catch |err| {
                 log.debug("global trash entry {s} was not removed: {t}", .{ path, err });
@@ -144,15 +146,20 @@ fn resetLayer(
     source: []const u8,
     prefix: []const u8,
 ) !void {
+    _ = Io.Dir.cwd().statFile(io, source, .{}) catch |err| switch (err) {
+        error.FileNotFound => {
+            try Io.Dir.cwd().createDirPath(io, source);
+            return;
+        },
+        else => return err,
+    };
+
     var random: [8]u8 = undefined;
     io.random(&random);
     const hex = std.fmt.bytesToHex(random, .lower);
     const name = try alloc.print("{s}-{s}", .{ prefix, hex });
     const target = try Io.Dir.path.join(alloc, &.{ trash_dir, name });
-    Io.Dir.renameAbsolute(source, target, io) catch |err| switch (err) {
-        error.FileNotFound => {},
-        else => return err,
-    };
+    try Io.Dir.renameAbsolute(source, target, io);
     try Io.Dir.cwd().createDirPath(io, source);
 }
 
@@ -331,6 +338,26 @@ test "an interrupted reset cold-starts and later recovers trash" {
     const recovered = recoverTrash(&store, alloc, false);
     try testing.expect(recovered.entries >= 2);
     try testing.expectEqual(@as(u64, 0), try tree.size(alloc, io, trash_dir));
+}
+
+test "a missing trash parent does not look like a missing source" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const alloc = arena_state.allocator();
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", alloc);
+    var store = try testStore(alloc, io, root);
+    const p = try testLayout(alloc, io, &store);
+    try makeTool(alloc, io, p, test_tool_a);
+    const missing_trash = try Io.Dir.path.join(alloc, &.{ p.root, "missing", "trash" });
+
+    try testing.expectError(
+        error.FileNotFound,
+        resetLayer(alloc, io, missing_trash, p.tools, "tools"),
+    );
+    try testing.expectEqual(@as(u64, 17), try tree.size(alloc, io, p.tools));
 }
 
 test "trash recovery supports dry-run and real cleanup" {
