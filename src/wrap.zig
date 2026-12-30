@@ -129,7 +129,7 @@ pub fn run(req: Request) !u8 {
 
     var global_run: ?global.Run = null;
     if (req.global_overlay) {
-        if (global.overlayLegacyRoot(alloc, req.env, req.cwd)) |_| {
+        if (global.overlayEnabled(alloc, req.env, req.cwd)) {
             if (global.begin(alloc, io, &store, zig)) |started| {
                 global_run = started;
                 try child_env.put("ZIG_GLOBAL_CACHE_DIR", started.view_dir);
@@ -166,7 +166,7 @@ fn runEnv(req: Request, zig: []const u8) !u8 {
     var global_run: ?global.Run = null;
     var store: Store = undefined;
     if (req.global_overlay) {
-        if (global.overlayLegacyRoot(alloc, req.env, req.cwd)) |_| {
+        if (global.overlayEnabled(alloc, req.env, req.cwd)) {
             const raw_store_root = req.store_root orelse try Store.defaultRoot(alloc, req.env);
             const store_root = try makeAbsolute(alloc, req.cwd, raw_store_root);
             store = .init(alloc, io, store_root);

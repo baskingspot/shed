@@ -52,7 +52,6 @@ pub const Trash = struct {
 };
 
 const trash_dir_name = ".trash";
-const seed_marker_name = ".seeded";
 const test_tool_a = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 const test_tool_b = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
 
@@ -180,7 +179,6 @@ fn testLayout(alloc: Allocator, io: Io, store: *Store) !global.Paths {
     try Io.Dir.cwd().createDirPath(io, p.shared_p);
     try Io.Dir.cwd().createDirPath(io, p.tools);
     try Io.Dir.cwd().createDirPath(io, p.runs);
-    try writeTestFile(alloc, io, p.shared, seed_marker_name, "1\n");
     return p;
 }
 
@@ -199,7 +197,6 @@ fn writeTestFile(
 
 fn makeTool(alloc: Allocator, io: Io, p: global.Paths, id: []const u8) !void {
     const base = try Io.Dir.path.join(alloc, &.{ p.tools, id });
-    try writeTestFile(alloc, io, base, seed_marker_name, "1\n");
     try writeTestFile(alloc, io, base, "h/manifest", "12345");
     try writeTestFile(alloc, io, base, "z/zir", "12345");
     try writeTestFile(alloc, io, base, "b/builtin", "12345");
@@ -242,8 +239,8 @@ test "dry run reports the exact aggregate without changes" {
 
     const stats = collect(&store, alloc, .{ .max_size = 1, .dry_run = true });
     try testing.expectEqual(State.would_reset, stats.state);
-    try testing.expectEqual(@as(u64, 27), stats.bytes);
-    try testing.expectEqual(@as(u64, 17), try tree.size(alloc, io, p.tools));
+    try testing.expectEqual(@as(u64, 25), stats.bytes);
+    try testing.expectEqual(@as(u64, 15), try tree.size(alloc, io, p.tools));
     try testing.expectEqual(@as(u64, 10), try tree.size(alloc, io, p.shared_o));
 }
 
@@ -264,7 +261,7 @@ test "reset removes outputs and tools but preserves packages and v1" {
 
     const stats = collect(&store, alloc, .{ .max_size = 1 });
     try testing.expectEqual(State.reset, stats.state);
-    try testing.expectEqual(@as(u64, 27), stats.bytes);
+    try testing.expectEqual(@as(u64, 25), stats.bytes);
     try testing.expectEqual(@as(u64, 0), try tree.size(alloc, io, p.tools));
     try testing.expectEqual(@as(u64, 0), try tree.size(alloc, io, p.shared_o));
     try testing.expect(tree.exists(io, try Io.Dir.path.join(alloc, &.{ p.shared_p, "package" })));
@@ -307,7 +304,7 @@ test "a busy generation changes nothing" {
 
     const stats = collect(&store, alloc, .{ .max_size = 1 });
     try testing.expectEqual(State.busy, stats.state);
-    try testing.expectEqual(@as(u64, 17), try tree.size(alloc, io, p.tools));
+    try testing.expectEqual(@as(u64, 15), try tree.size(alloc, io, p.tools));
     try testing.expectEqual(@as(u64, 10), try tree.size(alloc, io, p.shared_o));
 }
 
@@ -357,7 +354,7 @@ test "a missing trash parent does not look like a missing source" {
         error.FileNotFound,
         resetLayer(alloc, io, missing_trash, p.tools, "tools"),
     );
-    try testing.expectEqual(@as(u64, 17), try tree.size(alloc, io, p.tools));
+    try testing.expectEqual(@as(u64, 15), try tree.size(alloc, io, p.tools));
 }
 
 test "trash recovery supports dry-run and real cleanup" {

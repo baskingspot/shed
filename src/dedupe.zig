@@ -68,13 +68,15 @@ pub fn run(store: *Store, alloc: Allocator, opts: Options) !Stats {
         if (rec) |r| {
             if (r.incremental) continue;
         }
-        if (!opts.dry_run) {
-            // Hold every included cache through hashing and replacement.
-            // Dry-run replaces nothing and must not stall a wrapped build.
-            var lease = (try store.tryAcquireExclusiveLease(alloc, key)) orelse {
-                stats.busy += 1;
-                continue;
-            };
+        // A dry-run probes and releases so its report matches the real run.
+        // A real run holds every included cache through hashing and replacement.
+        var lease = (try store.tryAcquireExclusiveLease(alloc, key)) orelse {
+            stats.busy += 1;
+            continue;
+        };
+        if (opts.dry_run) {
+            lease.release();
+        } else {
             leases.append(alloc, lease) catch |err| {
                 lease.release();
                 return err;
@@ -436,8 +438,8 @@ test "dedupe skips a live cache across processes" {
     defer child.kill(io);
     try testing.expectEqualStrings("ready", try lease_test.readLine(alloc, io, &child));
     const dry = try run(&store, alloc, .{ .dry_run = true });
-    try testing.expectEqual(@as(usize, 0), dry.busy);
-    try testing.expectEqual(@as(u64, 1), dry.groups_linked);
+    try testing.expectEqual(@as(usize, 1), dry.busy);
+    try testing.expectEqual(@as(u64, 0), dry.groups_linked);
     const busy = try run(&store, alloc, .{});
     try testing.expectEqual(@as(usize, 1), busy.busy);
     try testing.expectEqual(@as(u64, 0), busy.groups_linked);
