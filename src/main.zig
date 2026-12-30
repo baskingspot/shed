@@ -505,19 +505,27 @@ fn writeGlobalResult(
         ),
         .busy => {
             const reason = if (global.reason.len > 0) global.reason else "a build is running";
-            try out.print("global: {s} of {s} apparent, not collected: {s}\n", .{
-                used_text,
-                budget_text,
-                reason,
-            });
+            if (global.bytes == 0) {
+                try out.print("global: not collected: {s}\n", .{reason});
+            } else {
+                try out.print("global: {s} of {s} apparent, not collected: {s}\n", .{
+                    used_text,
+                    budget_text,
+                    reason,
+                });
+            }
         },
         .failed => {
             const reason = if (global.reason.len > 0) global.reason else "global collection failed";
-            try out.print("global: {s} of {s} apparent, not collected: {s}\n", .{
-                used_text,
-                budget_text,
-                reason,
-            });
+            if (global.bytes == 0) {
+                try out.print("global: not collected: {s}\n", .{reason});
+            } else {
+                try out.print("global: {s} of {s} apparent, not collected: {s}\n", .{
+                    used_text,
+                    budget_text,
+                    reason,
+                });
+            }
         },
     }
     if (global.trash_entries > 0) {
@@ -1366,6 +1374,18 @@ test "global result lines report aggregate state and reason" {
     try testing.expectEqualStrings(
         "global: 74 GiB of 40 GiB apparent, not collected: a build is running\n",
         busy.buffered(),
+    );
+
+    var unmeasured_buf: [512]u8 = undefined;
+    var unmeasured: Io.Writer = .fixed(&unmeasured_buf);
+    try writeGlobalResult(&unmeasured, 40 * 1024 * 1024 * 1024, .{
+        .state = .busy,
+        .bytes = 0,
+        .reason = "a build is running",
+    }, true);
+    try testing.expectEqualStrings(
+        "global: not collected: a build is running\n",
+        unmeasured.buffered(),
     );
 
     var reset_buf: [512]u8 = undefined;
