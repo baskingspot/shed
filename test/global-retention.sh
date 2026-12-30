@@ -213,7 +213,7 @@ mkdir -p "$pending"
 printf 'pending\n' >"$pending/blob"
 printf 'package\n' >"$v2/shared/p/package"
 "$NEW_SHED" status >"$tmp/status.log" 2>&1
-grep -q ', trash 7 B' "$tmp/status.log" || fail "status did not show pending global trash"
+grep -q ', trash 8 B' "$tmp/status.log" || fail "status did not show pending global trash"
 env -C "$tmp/interrupted-project" PAUSE_DIR="$tmp/pause" PAUSE_NAME=interrupted \
 	SHED_ZIG="$pause_zig" "$NEW_SHED" zig build --summary all >"$tmp/interrupted.log" 2>&1 &
 interrupted_pid=$!
