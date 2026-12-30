@@ -31,8 +31,9 @@
 //! The shared and tool layers start empty and never read the legacy Zig
 //! global cache. Every `h/` file opened writable is copied up into the private
 //! upper layer, so manifest locks never cross invocations. On exit, new `o/`
-//! and `b/` directory entries, and new `p/` files are copied to a fresh temp
-//! path and atomically renamed into the shared layers. `z/` is never promoted.
+//! and `b/` directory entries land first. New `h/` manifests land last, and no
+//! manifest lands when any output fails. New `p/` files use the same temp and
+//! rename path. `z/` is never promoted.
 //!
 //! A run is assembled under `runs/.tmp-<random>`. Its run lease exists before
 //! an atomic rename publishes it under `runs/`. The run and generation leases
@@ -68,10 +69,9 @@ const run_temp_prefix = ".tmp-";
 
 const CloneResult = enum { cloned, unsupported };
 const CloneError = error{ NoSpaceLeft, DiskQuota, InputOutput, CloneFailed };
-const CloneFn = *const fn (?*anyopaque, Io, Io.File, Io.File) CloneError!CloneResult;
+const CloneFn = *const fn (Io, Io.File, Io.File) CloneError!CloneResult;
 
 fn kernelClone(
-    _: ?*anyopaque,
     io: Io,
     src: Io.File,
     dest: Io.File,
@@ -265,7 +265,7 @@ pub fn tryAcquireGenerationLease(alloc: Allocator, store: *Store) !?Store.Lease 
 }
 
 /// Try to exclude a running process from its published run directory. A
-/// missing lease is an error. Legacy runs need that distinction for safety.
+/// missing lease is an error, so the caller can distinguish stale debris.
 pub fn tryAcquireRunLease(alloc: Allocator, io: Io, run_dir: []const u8) !?Store.Lease {
     const path = try Io.Dir.path.join(alloc, &.{ run_dir, run_lease_name });
     const file = try Io.Dir.cwd().openFile(io, path, .{ .mode = .read_write });
@@ -395,7 +395,6 @@ fn ensureToolDirs(alloc: Allocator, io: Io, tool_dir: []const u8) !void {
 
 const CopyOptions = struct {
     clone: CloneFn = kernelClone,
-    clone_ctx: ?*anyopaque = null,
 };
 
 fn copyTreeReflink(
@@ -470,7 +469,7 @@ fn copyFile(
     };
     defer dest.close(io);
 
-    switch (try options.clone(options.clone_ctx, io, src, dest)) {
+    switch (try options.clone(io, src, dest)) {
         .cloned => {
             try dest.setPermissions(io, permissions);
             return;
@@ -795,18 +794,6 @@ pub const StaleRunOptions = struct {
     dry_run: bool = false,
 };
 
-/// Remove abandoned run directories older than `stale_run_ns`. A missing
-/// lease is debris from an interrupted cleanup. Called by `shed gc`.
-pub fn cleanStaleRuns(
-    store: *Store,
-    alloc: Allocator,
-    io: Io,
-    now_ns: i64,
-) !usize {
-    const stats = try cleanStaleRunsWithOptions(store, alloc, io, now_ns, .{});
-    return stats.count;
-}
-
 /// Report or remove stale runs. Dry-run takes the same nonblocking leases but
 /// changes no files, permissions, or directories.
 pub fn cleanStaleRunsWithOptions(
@@ -900,11 +887,11 @@ fn writeRunLease(alloc: Allocator, io: Io, run_dir: []const u8) !void {
     try writeRel(alloc, io, run_dir, run_lease_name, "");
 }
 
-fn testRejectClone(_: ?*anyopaque, _: Io, _: Io.File, _: Io.File) CloneError!CloneResult {
+fn testRejectClone(_: Io, _: Io.File, _: Io.File) CloneError!CloneResult {
     return .unsupported;
 }
 
-fn testInputOutputClone(_: ?*anyopaque, _: Io, _: Io.File, _: Io.File) CloneError!CloneResult {
+fn testInputOutputClone(_: Io, _: Io.File, _: Io.File) CloneError!CloneResult {
     return error.InputOutput;
 }
 
@@ -1225,8 +1212,8 @@ test "stale runs are removed and mode-000 work dirs are cleaned" {
     try testing.expect(tree.exists(io, young_run));
     const nested_stat = try Io.Dir.cwd().statFile(io, old_nested, .{});
     try testing.expectEqual(@as(u32, 0), nested_stat.permissions.toMode() & 0o777);
-    const removed = try cleanStaleRuns(&store, alloc, io, now);
-    try testing.expectEqual(@as(usize, 2), removed);
+    const removed = try cleanStaleRunsWithOptions(&store, alloc, io, now, .{});
+    try testing.expectEqual(@as(usize, 2), removed.count);
     try testing.expect(!tree.exists(io, old_run));
     try testing.expect(tree.exists(io, young_run));
     try testing.expect(!tree.exists(io, legacy_run));
@@ -1349,8 +1336,8 @@ test "global run leases skip a live old run and release cleanly" {
     try testing.expect(!try hasTempEntry(io, p.runs));
     try setRunTimestamp(io, active, old_time);
 
-    const removed = try cleanStaleRuns(&store, alloc, io, now);
-    try testing.expectEqual(@as(usize, 2), removed);
+    const removed = try cleanStaleRunsWithOptions(&store, alloc, io, now, .{});
+    try testing.expectEqual(@as(usize, 2), removed.count);
     try testing.expect(!tree.exists(io, abandoned));
     try testing.expect(tree.exists(io, active));
     try testing.expect(!tree.exists(io, legacy));
@@ -1401,8 +1388,8 @@ test "global run leases release on interruption" {
         return error.TestUnexpectedResult;
     lease.release();
     try expectGenerationLease(alloc, &store, .free);
-    const removed = try cleanStaleRuns(&store, alloc, io, now);
-    try testing.expectEqual(@as(usize, 2), removed);
+    const removed = try cleanStaleRunsWithOptions(&store, alloc, io, now, .{});
+    try testing.expectEqual(@as(usize, 2), removed.count);
     try testing.expect(!tree.exists(io, active));
     try testing.expect(!tree.exists(io, legacy));
 }

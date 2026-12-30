@@ -711,7 +711,10 @@ fn runStatus(ctx: Context, rest: []const []const u8, stdout: *Io.Writer, stderr:
     for (keys) |key| {
         const rec = store.readRecord(ctx.alloc, key);
         const cache = try store.cacheDir(ctx.alloc, key);
-        const measured = try tree.statusSize(ctx.alloc, ctx.io, cache);
+        const measured = tree.statusSize(ctx.alloc, ctx.io, cache) catch tree.StatusSize{
+            .bytes = 0,
+            .complete = false,
+        };
         if (!measured.complete) status_incomplete = true;
         total +|= measured.bytes;
 

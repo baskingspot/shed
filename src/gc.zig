@@ -133,7 +133,7 @@ pub fn collect(store: *Store, alloc: Allocator, opts: Options, now_ns: i64) !Sta
         const stat = Io.Dir.cwd().statFile(store.io, dir, .{}) catch continue;
         const rec = store.readRecord(alloc, key);
         const cache = try store.cacheDir(alloc, key);
-        const size = try tree.size(alloc, store.io, cache);
+        const size = tree.size(alloc, store.io, cache) catch 0;
         const last_used_ns: i64 = if (rec) |r| r.last_used_ns else @intCast(stat.mtime.nanoseconds);
         const checkout: ?[]const u8 = if (rec) |r| r.checkout else null;
         const gone = if (checkout) |path| !tree.exists(store.io, path) else false;
