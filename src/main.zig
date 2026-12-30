@@ -84,10 +84,10 @@ const gc_help =
 const status_help =
     \\Usage: shed status
     \\
-    \\Show worktree cache usage against the budget, apparent global layer and
-    \\store sizes, the cache root, and one row per managed checkout cache.
-    \\When SHED_GLOBAL_MAX_SIZE is set, also show global output and tool-layer
-    \\use against that budget. States are live, idle (past the idle window),
+    \\Show worktree cache usage against the budget, apparent global layer,
+    \\trash, and store sizes, the cache root, and one row per managed checkout
+    \\cache. When SHED_GLOBAL_MAX_SIZE is set, also show global output and
+    \\tool-layer use against that budget. States are live, idle (past the idle window),
     \\in use (a build holds its lease), gone (the checkout is missing), and no
     \\record.
     \\
@@ -880,21 +880,30 @@ fn writeSpaceSummary(
     const shared_o = try tree.statusSize(alloc, ctx.io, p.shared_o);
     const tools = try tree.statusSize(alloc, ctx.io, p.tools);
     const runs = try tree.statusSize(alloc, ctx.io, p.runs);
+    const trash_path = try Io.Dir.path.join(alloc, &.{ p.root, ".trash" });
+    const trash_present = tree.exists(ctx.io, trash_path);
+    const trash = try tree.statusSize(alloc, ctx.io, trash_path);
     const store_dir = try store.storeDir(alloc);
     const store_bytes = try tree.statusSize(alloc, ctx.io, store_dir);
-    const global_incomplete = !shared.complete or !tools.complete or !runs.complete;
+    const global_incomplete = !shared.complete or !tools.complete or !runs.complete or
+        (trash_present and !trash.complete);
 
     var shared_buf: [32]u8 = undefined;
     var tools_buf: [32]u8 = undefined;
     var runs_buf: [32]u8 = undefined;
     var store_buf: [32]u8 = undefined;
     try ctx.palette.paint(out, .bold, "global apparent:");
-    try out.print(" shared {s}, tools {s}, runs {s}{s}\n", .{
+    try out.print(" shared {s}, tools {s}, runs {s}", .{
         try formatSize(&shared_buf, shared.bytes),
         try formatSize(&tools_buf, tools.bytes),
         try formatSize(&runs_buf, runs.bytes),
-        if (global_incomplete) " (incomplete)" else "",
     });
+    if (trash_present) {
+        var trash_buf: [32]u8 = undefined;
+        try out.print(", trash {s}", .{try formatSize(&trash_buf, trash.bytes)});
+    }
+    if (global_incomplete) try out.writeAll(" (incomplete)");
+    try out.writeByte('\n');
     if (global_max_size > 0) {
         var used_buf: [32]u8 = undefined;
         const used_text = try formatSize(&used_buf, shared_o.bytes +| tools.bytes);
@@ -1225,6 +1234,8 @@ test "status lists managed caches and apparent layer bytes" {
     try testing.expect(std.mem.find(u8, out_writer.buffered(), store_root) != null);
     try testing.expect(std.mem.find(u8, out_writer.buffered(), "no managed caches") != null);
 
+    const trash_dir = try Io.Dir.path.join(alloc, &.{ p.root, ".trash" });
+    try writeTestFile(alloc, io, trash_dir, "leftover", "ab");
     try env.put("SHED_GLOBAL_MAX_SIZE", "1G");
     var budget_buf: [4096]u8 = undefined;
     var budget_writer: Io.Writer = .fixed(&budget_buf);
@@ -1236,6 +1247,11 @@ test "status lists managed caches and apparent layer bytes" {
         .self_exe = null,
     }, "shed", &.{"status"}, &budget_writer, &err_writer);
     try testing.expectEqual(@as(u8, 0), budget_code);
+    try testing.expect(std.mem.find(
+        u8,
+        budget_writer.buffered(),
+        "global apparent: shared 7 B, tools 5 B, runs 6 B, trash 2 B\n",
+    ) != null);
     try testing.expect(std.mem.find(
         u8,
         budget_writer.buffered(),
