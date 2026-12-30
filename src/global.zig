@@ -1759,6 +1759,8 @@ test "stale runs are removed and mode-000 work dirs are cleaned" {
     try testing.expect(dry.bytes > 0);
     try testing.expect(tree.exists(io, old_run));
     try testing.expect(tree.exists(io, young_run));
+    const nested_stat = try Io.Dir.cwd().statFile(io, old_nested, .{});
+    try testing.expectEqual(@as(u32, 0), nested_stat.permissions.toMode() & 0o777);
     const removed = try cleanStaleRuns(&store, alloc, io, now);
     try testing.expectEqual(@as(usize, 1), removed);
     try testing.expect(!tree.exists(io, old_run));
