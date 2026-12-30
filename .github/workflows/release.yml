@@ -15,7 +15,7 @@ jobs:
       contents: write
       id-token: write
       attestations: write
-    uses: baskingspot/gh-actions/.github/workflows/release.yml@6e5a35ac8a17242822bdd04249e548485ed0a839 # v0.15.1
+    uses: baskingspot/gh-actions/.github/workflows/release.yml@c38f71100c8e98afee1090e09f984c3f3dc33b4f # v0.19.0
     secrets:
       CACHIX_AUTH_TOKEN: ${{ secrets.CACHIX_AUTH_TOKEN }}
       APP_PRIVATE_KEY: ${{ secrets.APP_PRIVATE_KEY }}

@@ -1,5 +1,6 @@
 jobs:
   - recipe: test
+  - recipe: package
   - recipe: lint
   - recipe: test
     runners: [ubuntu-26.04-arm]
