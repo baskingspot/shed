@@ -61,7 +61,7 @@ const Entry = struct {
     inode: u64,
 };
 
-pub fn run(store: *Store, alloc: Allocator, opts: Options) !Stats {
+pub fn run(store: *Store, arena: Allocator, opts: Options) !Stats {
     try store.ensure();
 
     var stats: Stats = .empty;
@@ -69,29 +69,29 @@ pub fn run(store: *Store, alloc: Allocator, opts: Options) !Stats {
     defer for (leases.items) |*lease| lease.release();
 
     var entries: ArrayList(Entry) = .empty;
-    const keys = try store.listKeys(alloc);
+    const keys = try store.listKeys(arena);
     for (keys) |key| {
-        const rec = store.readRecord(alloc, key);
+        const rec = store.readRecord(arena, key);
         if (rec) |r| {
             if (r.incremental) continue;
         }
         // A dry-run probes and releases so its report matches the real run.
         // A real run holds every included cache through hashing and replacement.
-        var lease = (try store.tryAcquireExclusiveLease(alloc, key)) orelse {
+        var lease = (try store.tryAcquireExclusiveLease(arena, key)) orelse {
             stats.busy += 1;
             continue;
         };
         if (opts.dry_run) {
             lease.release();
         } else {
-            leases.append(alloc, lease) catch |err| {
+            leases.append(arena, lease) catch |err| {
                 lease.release();
                 return err;
             };
         }
 
-        const cache = try store.cacheDir(alloc, key);
-        const o_dir = try Io.Dir.path.join(alloc, &.{ cache, "o" });
+        const cache = try store.cacheDir(arena, key);
+        const o_dir = try Io.Dir.path.join(arena, &.{ cache, "o" });
         const open_result = Io.Dir.cwd().openDir(store.io, o_dir, .{ .iterate = true });
         var dir = open_result catch |err| switch (err) {
             error.FileNotFound => continue,
@@ -99,21 +99,21 @@ pub fn run(store: *Store, alloc: Allocator, opts: Options) !Stats {
         };
         defer dir.close(store.io);
 
-        var walker = try dir.walk(alloc);
+        var walker = try dir.walk(arena);
         defer walker.deinit();
         while (try walker.next(store.io)) |walk_entry| {
             if (walk_entry.kind != .file) continue;
             const stat = walk_entry.dir.statFile(store.io, walk_entry.basename, .{}) catch continue;
-            const path = try Io.Dir.path.join(alloc, &.{ o_dir, walk_entry.path });
-            try entries.append(alloc, .{ .path = path, .size = stat.size, .inode = stat.inode });
+            const path = try Io.Dir.path.join(arena, &.{ o_dir, walk_entry.path });
+            try entries.append(arena, .{ .path = path, .size = stat.size, .inode = stat.inode });
         }
     }
 
     mem.sort(Entry, entries.items, {}, bySizeThenPath);
 
     stats.files_scanned = entries.items.len;
-    const store_dir = try store.storeDir(alloc);
-    var inode_hashes: AutoHashMap(u64, [32]u8) = .init(alloc);
+    const store_dir = try store.storeDir(arena);
+    var inode_hashes: AutoHashMap(u64, [32]u8) = .init(arena);
 
     var start: usize = 0;
     while (start < entries.items.len) {
@@ -123,7 +123,7 @@ pub fn run(store: *Store, alloc: Allocator, opts: Options) !Stats {
         if (end - start >= 2) {
             try dedupeSizeGroup(
                 store,
-                alloc,
+                arena,
                 store_dir,
                 entries.items[start..end],
                 &inode_hashes,
@@ -134,7 +134,7 @@ pub fn run(store: *Store, alloc: Allocator, opts: Options) !Stats {
         start = end;
     }
 
-    const pruned = try store.pruneStore(alloc, opts.dry_run);
+    const pruned = try store.pruneStore(arena, opts.dry_run);
     stats.store_files = pruned.files;
     stats.store_bytes = pruned.bytes;
     return stats;
@@ -147,7 +147,7 @@ fn bySizeThenPath(_: void, a: Entry, b: Entry) bool {
 
 fn dedupeSizeGroup(
     store: *Store,
-    alloc: Allocator,
+    arena: Allocator,
     store_dir: []const u8,
     group: []const Entry,
     inode_hashes: *AutoHashMap(u64, [32]u8),
@@ -155,7 +155,7 @@ fn dedupeSizeGroup(
     stats: *Stats,
 ) !void {
     inode_hashes.clearRetainingCapacity();
-    var by_hash: AutoHashMap([32]u8, ArrayList(usize)) = .init(alloc);
+    var by_hash: AutoHashMap([32]u8, ArrayList(usize)) = .init(arena);
 
     for (group, 0..) |entry, index| {
         const digest = inode_hashes.get(entry.inode) orelse blk: {
@@ -167,20 +167,20 @@ fn dedupeSizeGroup(
         };
         const gop = try by_hash.getOrPut(digest);
         if (!gop.found_existing) gop.value_ptr.* = .empty;
-        try gop.value_ptr.append(alloc, index);
+        try gop.value_ptr.append(arena, index);
     }
 
     var it = by_hash.iterator();
     while (it.next()) |hash_entry| {
         const list = hash_entry.value_ptr.items;
         if (list.len < 2) continue;
-        try linkHashGroup(store, alloc, store_dir, group, list, hash_entry.key_ptr.*, opts, stats);
+        try linkHashGroup(store, arena, store_dir, group, list, hash_entry.key_ptr.*, opts, stats);
     }
 }
 
 fn linkHashGroup(
     store: *Store,
-    alloc: Allocator,
+    arena: Allocator,
     store_dir: []const u8,
     group: []const Entry,
     list: []const usize,
@@ -189,7 +189,7 @@ fn linkHashGroup(
     stats: *Stats,
 ) !void {
     const canonical = group[list[0]];
-    var distinct_inodes: AutoHashMap(u64, void) = .init(alloc);
+    var distinct_inodes: AutoHashMap(u64, void) = .init(arena);
     for (list) |index| {
         try distinct_inodes.put(group[index].inode, {});
     }
@@ -208,9 +208,9 @@ fn linkHashGroup(
     if (opts.dry_run) return;
 
     const hex = fmt.bytesToHex(digest, .lower);
-    const shard = try Io.Dir.path.join(alloc, &.{ store_dir, hex[0..2] });
+    const shard = try Io.Dir.path.join(arena, &.{ store_dir, hex[0..2] });
     try Io.Dir.cwd().createDirPath(store.io, shard);
-    const blob_path = try Io.Dir.path.join(alloc, &.{ shard, &hex });
+    const blob_path = try Io.Dir.path.join(arena, &.{ shard, &hex });
 
     if (!tree.exists(store.io, blob_path)) {
         const link_result = Io.Dir.hardLink(
@@ -230,18 +230,18 @@ fn linkHashGroup(
     for (list) |index| {
         const entry = group[index];
         if (entry.inode == canonical.inode) continue;
-        replaceWithLink(alloc, store.io, entry.path, blob_path) catch continue;
+        replaceWithLink(arena, store.io, entry.path, blob_path) catch continue;
     }
 }
 
-fn replaceWithLink(alloc: Allocator, io: Io, dest_path: []const u8, blob_path: []const u8) !void {
+fn replaceWithLink(arena: Allocator, io: Io, dest_path: []const u8, blob_path: []const u8) !void {
     var random: [8]u8 = undefined;
     io.random(&random);
     const suffix = fmt.bytesToHex(random, .lower);
     const dir_name = Io.Dir.path.dirname(dest_path) orelse ".";
     const base_name = Io.Dir.path.basename(dest_path);
-    const temp_name = try alloc.print("{s}.shed-link-{s}", .{ base_name, suffix });
-    const temp_path = try Io.Dir.path.join(alloc, &.{ dir_name, temp_name });
+    const temp_name = try arena.print("{s}.shed-link-{s}", .{ base_name, suffix });
+    const temp_path = try Io.Dir.path.join(arena, &.{ dir_name, temp_name });
 
     try Io.Dir.hardLink(Io.Dir.cwd(), blob_path, Io.Dir.cwd(), temp_path, io, .{});
     errdefer Io.Dir.cwd().deleteFile(io, temp_path) catch |err| {
@@ -272,15 +272,15 @@ fn hashFile(io: Io, path: []const u8) ![32]u8 {
 
 fn writeCacheFile(
     store: *Store,
-    alloc: Allocator,
+    arena: Allocator,
     key: []const u8,
     rel_path: []const u8,
     data: []const u8,
 ) ![]const u8 {
     var lease = try store.acquireSharedLease(key);
     lease.release();
-    const cache = try store.cacheDir(alloc, key);
-    const path = try Io.Dir.path.join(alloc, &.{ cache, rel_path });
+    const cache = try store.cacheDir(arena, key);
+    const path = try Io.Dir.path.join(arena, &.{ cache, rel_path });
     const parent = Io.Dir.path.dirname(path) orelse cache;
     try Io.Dir.cwd().createDirPath(store.io, parent);
     try Io.Dir.cwd().writeFile(store.io, .{ .sub_path = path, .data = data });
@@ -299,27 +299,27 @@ fn writeRecord(store: *Store, key: []const u8, checkout: []const u8) !void {
 test "dedupe hardlinks identical outputs through the store" {
     var arena_state: ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
-    const alloc = arena_state.allocator();
+    const arena = arena_state.allocator();
     const io = testing.io;
 
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
-    const root = try tmp.dir.realPathFileAlloc(io, ".", alloc);
-    var store: Store = .init(alloc, io, root);
+    const root = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    var store: Store = .init(arena, io, root);
     try store.ensure();
 
-    const checkout = try Io.Dir.path.join(alloc, &.{ root, "checkout" });
+    const checkout = try Io.Dir.path.join(arena, &.{ root, "checkout" });
     try Io.Dir.cwd().createDirPath(io, checkout);
-    const key_a = try Store.keyFor(alloc, "/work/a");
-    const key_b = try Store.keyFor(alloc, "/work/b");
+    const key_a = try Store.keyFor(arena, "/work/a");
+    const key_b = try Store.keyFor(arena, "/work/b");
     try writeRecord(&store, key_a, checkout);
     try writeRecord(&store, key_b, checkout);
 
-    const path_a = try writeCacheFile(&store, alloc, key_a, "o/aaaa/one", "identical-payload");
-    const path_b = try writeCacheFile(&store, alloc, key_b, "o/bbbb/two", "identical-payload");
-    _ = try writeCacheFile(&store, alloc, key_a, "o/aaaa/unique", "only-in-a");
+    const path_a = try writeCacheFile(&store, arena, key_a, "o/aaaa/one", "identical-payload");
+    const path_b = try writeCacheFile(&store, arena, key_b, "o/bbbb/two", "identical-payload");
+    _ = try writeCacheFile(&store, arena, key_a, "o/aaaa/unique", "only-in-a");
 
-    const stats = try run(&store, alloc, .{});
+    const stats = try run(&store, arena, .{});
     try testing.expectEqual(@as(u64, 1), stats.groups_linked);
     try testing.expectEqual(@as(u64, 1), stats.files_linked);
     try testing.expectEqual(@as(u64, 17), stats.saved_bytes);
@@ -333,25 +333,25 @@ test "dedupe hardlinks identical outputs through the store" {
 test "dedupe dry run leaves files alone" {
     var arena_state: ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
-    const alloc = arena_state.allocator();
+    const arena = arena_state.allocator();
     const io = testing.io;
 
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
-    const root = try tmp.dir.realPathFileAlloc(io, ".", alloc);
-    var store: Store = .init(alloc, io, root);
+    const root = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    var store: Store = .init(arena, io, root);
     try store.ensure();
 
-    const checkout = try Io.Dir.path.join(alloc, &.{ root, "checkout" });
+    const checkout = try Io.Dir.path.join(arena, &.{ root, "checkout" });
     try Io.Dir.cwd().createDirPath(io, checkout);
-    const key_a = try Store.keyFor(alloc, "/work/a");
-    const key_b = try Store.keyFor(alloc, "/work/b");
+    const key_a = try Store.keyFor(arena, "/work/a");
+    const key_b = try Store.keyFor(arena, "/work/b");
     try writeRecord(&store, key_a, checkout);
     try writeRecord(&store, key_b, checkout);
-    const path_a = try writeCacheFile(&store, alloc, key_a, "o/aaaa/one", "same-bytes");
-    const path_b = try writeCacheFile(&store, alloc, key_b, "o/bbbb/two", "same-bytes");
+    const path_a = try writeCacheFile(&store, arena, key_a, "o/aaaa/one", "same-bytes");
+    const path_b = try writeCacheFile(&store, arena, key_b, "o/bbbb/two", "same-bytes");
 
-    const stats = try run(&store, alloc, .{ .dry_run = true });
+    const stats = try run(&store, arena, .{ .dry_run = true });
     try testing.expectEqual(@as(u64, 10), stats.saved_bytes);
     const stat_a = try Io.Dir.cwd().statFile(io, path_a, .{});
     const stat_b = try Io.Dir.cwd().statFile(io, path_b, .{});
@@ -361,19 +361,19 @@ test "dedupe dry run leaves files alone" {
 test "dedupe skips a cache marked incremental" {
     var arena_state: ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
-    const alloc = arena_state.allocator();
+    const arena = arena_state.allocator();
     const io = testing.io;
 
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
-    const root = try tmp.dir.realPathFileAlloc(io, ".", alloc);
-    var store: Store = .init(alloc, io, root);
+    const root = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    var store: Store = .init(arena, io, root);
     try store.ensure();
 
-    const checkout = try Io.Dir.path.join(alloc, &.{ root, "checkout" });
+    const checkout = try Io.Dir.path.join(arena, &.{ root, "checkout" });
     try Io.Dir.cwd().createDirPath(io, checkout);
-    const key_a = try Store.keyFor(alloc, "/work/a");
-    const key_b = try Store.keyFor(alloc, "/work/b");
+    const key_a = try Store.keyFor(arena, "/work/a");
+    const key_b = try Store.keyFor(arena, "/work/b");
     try store.writeRecord(key_a, .{
         .checkout = checkout,
         .created_ns = 1,
@@ -381,18 +381,18 @@ test "dedupe skips a cache marked incremental" {
         .incremental = true,
     });
     try writeRecord(&store, key_b, checkout);
-    _ = try writeCacheFile(&store, alloc, key_a, "o/aaaa/one", "same-bytes");
-    _ = try writeCacheFile(&store, alloc, key_b, "o/bbbb/two", "same-bytes");
+    _ = try writeCacheFile(&store, arena, key_a, "o/aaaa/one", "same-bytes");
+    _ = try writeCacheFile(&store, arena, key_b, "o/bbbb/two", "same-bytes");
 
-    const stats = try run(&store, alloc, .{});
+    const stats = try run(&store, arena, .{});
     try testing.expectEqual(@as(u64, 0), stats.saved_bytes);
 }
 
-fn dedupeLeaseHelper(alloc: Allocator, io: Io) !void {
-    var env = try lease_test.environment(alloc);
+fn dedupeLeaseHelper(arena: Allocator, io: Io) !void {
+    var env = try lease_test.environment(arena);
     const root = env.get(lease_test.store_root_name) orelse return error.TestUnexpectedResult;
     const key = env.get(lease_test.checkout_key_name) orelse return error.TestUnexpectedResult;
-    var store: Store = .init(alloc, io, root);
+    var store: Store = .init(arena, io, root);
     try store.ensure();
     var lease = try store.acquireSharedLease(key);
     defer lease.release();
@@ -401,53 +401,53 @@ fn dedupeLeaseHelper(alloc: Allocator, io: Io) !void {
 }
 
 fn spawnDedupeHelper(
-    alloc: Allocator,
+    arena: Allocator,
     io: Io,
     test_name: []const u8,
     root: []const u8,
     key: []const u8,
 ) !Child {
-    var env = try lease_test.environment(alloc);
+    var env = try lease_test.environment(arena);
     _ = env.orderedRemove("TESTINGX_FILTER");
     _ = env.orderedRemove("TESTINGX_SKIP");
     try env.put(lease_test.helper_mode_name, "dedupe");
     try env.put(lease_test.store_root_name, root);
     try env.put(lease_test.checkout_key_name, key);
-    return lease_test.spawn(alloc, io, test_name, &env);
+    return lease_test.spawn(arena, io, test_name, &env);
 }
 
 test "dedupe skips a live cache across processes" {
     const test_name = "dedupe skips a live cache across processes";
     var arena_state: ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
-    const alloc = arena_state.allocator();
+    const arena = arena_state.allocator();
     const io = testing.io;
-    if (try lease_test.isHelper(alloc, "dedupe")) {
-        try dedupeLeaseHelper(alloc, io);
+    if (try lease_test.isHelper(arena, "dedupe")) {
+        try dedupeLeaseHelper(arena, io);
         return;
     }
 
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
-    const root = try tmp.dir.realPathFileAlloc(io, ".", alloc);
-    var store: Store = .init(alloc, io, root);
+    const root = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    var store: Store = .init(arena, io, root);
     try store.ensure();
-    const checkout = try Io.Dir.path.join(alloc, &.{ root, "checkout" });
+    const checkout = try Io.Dir.path.join(arena, &.{ root, "checkout" });
     try Io.Dir.cwd().createDirPath(io, checkout);
-    const key_a = try Store.keyFor(alloc, "/work/live-a");
-    const key_b = try Store.keyFor(alloc, "/work/live-b");
+    const key_a = try Store.keyFor(arena, "/work/live-a");
+    const key_b = try Store.keyFor(arena, "/work/live-b");
     try writeRecord(&store, key_a, checkout);
     try writeRecord(&store, key_b, checkout);
-    const path_a = try writeCacheFile(&store, alloc, key_a, "o/aaaa/one", "process-bytes");
-    const path_b = try writeCacheFile(&store, alloc, key_b, "o/bbbb/two", "process-bytes");
+    const path_a = try writeCacheFile(&store, arena, key_a, "o/aaaa/one", "process-bytes");
+    const path_b = try writeCacheFile(&store, arena, key_b, "o/bbbb/two", "process-bytes");
 
-    var child = try spawnDedupeHelper(alloc, io, test_name, root, key_a);
+    var child = try spawnDedupeHelper(arena, io, test_name, root, key_a);
     defer child.kill(io);
-    try testing.expectEqualStrings("ready", try lease_test.readLine(alloc, io, &child));
-    const dry = try run(&store, alloc, .{ .dry_run = true });
+    try testing.expectEqualStrings("ready", try lease_test.readLine(arena, io, &child));
+    const dry = try run(&store, arena, .{ .dry_run = true });
     try testing.expectEqual(@as(usize, 1), dry.busy);
     try testing.expectEqual(@as(u64, 0), dry.groups_linked);
-    const busy = try run(&store, alloc, .{});
+    const busy = try run(&store, arena, .{});
     try testing.expectEqual(@as(usize, 1), busy.busy);
     try testing.expectEqual(@as(u64, 0), busy.groups_linked);
     const busy_a = try Io.Dir.cwd().statFile(io, path_a, .{});
@@ -455,7 +455,7 @@ test "dedupe skips a live cache across processes" {
     try testing.expect(busy_a.inode != busy_b.inode);
 
     try lease_test.stop(io, &child);
-    const later = try run(&store, alloc, .{});
+    const later = try run(&store, arena, .{});
     try testing.expectEqual(@as(usize, 0), later.busy);
     try testing.expectEqual(@as(u64, 1), later.groups_linked);
     const later_a = try Io.Dir.cwd().statFile(io, path_a, .{});
@@ -467,33 +467,33 @@ test "dedupe proceeds after a lease holder is interrupted" {
     const test_name = "dedupe proceeds after a lease holder is interrupted";
     var arena_state: ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
-    const alloc = arena_state.allocator();
+    const arena = arena_state.allocator();
     const io = testing.io;
-    if (try lease_test.isHelper(alloc, "dedupe")) {
-        try dedupeLeaseHelper(alloc, io);
+    if (try lease_test.isHelper(arena, "dedupe")) {
+        try dedupeLeaseHelper(arena, io);
         return;
     }
 
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
-    const root = try tmp.dir.realPathFileAlloc(io, ".", alloc);
-    var store: Store = .init(alloc, io, root);
+    const root = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    var store: Store = .init(arena, io, root);
     try store.ensure();
-    const checkout = try Io.Dir.path.join(alloc, &.{ root, "checkout" });
+    const checkout = try Io.Dir.path.join(arena, &.{ root, "checkout" });
     try Io.Dir.cwd().createDirPath(io, checkout);
-    const key_a = try Store.keyFor(alloc, "/work/interrupted-a");
-    const key_b = try Store.keyFor(alloc, "/work/interrupted-b");
+    const key_a = try Store.keyFor(arena, "/work/interrupted-a");
+    const key_b = try Store.keyFor(arena, "/work/interrupted-b");
     try writeRecord(&store, key_a, checkout);
     try writeRecord(&store, key_b, checkout);
-    const path_a = try writeCacheFile(&store, alloc, key_a, "o/aaaa/one", "interrupt-bytes");
-    const path_b = try writeCacheFile(&store, alloc, key_b, "o/bbbb/two", "interrupt-bytes");
+    const path_a = try writeCacheFile(&store, arena, key_a, "o/aaaa/one", "interrupt-bytes");
+    const path_b = try writeCacheFile(&store, arena, key_b, "o/bbbb/two", "interrupt-bytes");
 
-    var child = try spawnDedupeHelper(alloc, io, test_name, root, key_a);
+    var child = try spawnDedupeHelper(arena, io, test_name, root, key_a);
     defer child.kill(io);
-    try testing.expectEqualStrings("ready", try lease_test.readLine(alloc, io, &child));
+    try testing.expectEqualStrings("ready", try lease_test.readLine(arena, io, &child));
     lease_test.interrupt(io, &child);
 
-    const stats = try run(&store, alloc, .{});
+    const stats = try run(&store, arena, .{});
     try testing.expectEqual(@as(usize, 0), stats.busy);
     try testing.expectEqual(@as(u64, 1), stats.groups_linked);
     const stat_a = try Io.Dir.cwd().statFile(io, path_a, .{});

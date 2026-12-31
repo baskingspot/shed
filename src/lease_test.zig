@@ -14,12 +14,12 @@ pub const store_root_name = "SHED_TEST_STORE_ROOT";
 pub const checkout_key_name = "SHED_TEST_CHECKOUT_KEY";
 pub const tool_id_name = "SHED_TEST_TOOL_ID";
 
-pub fn environment(alloc: Allocator) !EnvironMap {
-    return testing.environ.createMap(alloc);
+pub fn environment(arena: Allocator) !EnvironMap {
+    return testing.environ.createMap(arena);
 }
 
-pub fn isHelper(alloc: Allocator, expected: []const u8) !bool {
-    var env = try environment(alloc);
+pub fn isHelper(arena: Allocator, expected: []const u8) !bool {
+    var env = try environment(arena);
     defer env.deinit();
     const mode = env.get(helper_mode_name) orelse return false;
     return mem.eql(u8, mode, expected);
@@ -28,13 +28,13 @@ pub fn isHelper(alloc: Allocator, expected: []const u8) !bool {
 /// Re-run this test binary with one test selected. The helper environment
 /// branch in that test holds the production lease instead of recursing.
 pub fn spawn(
-    alloc: Allocator,
+    arena: Allocator,
     io: Io,
     test_name: []const u8,
     env: *const EnvironMap,
 ) !Child {
-    const executable = try process.executablePathAlloc(io, alloc);
-    const filter = try alloc.print("--filter={s}", .{test_name});
+    const executable = try process.executablePathAlloc(io, arena);
+    const filter = try arena.print("--filter={s}", .{test_name});
     return process.spawn(io, .{
         .argv = &.{
             executable,
@@ -49,11 +49,11 @@ pub fn spawn(
     });
 }
 
-pub fn readLine(alloc: Allocator, io: Io, child: *Child) ![]const u8 {
+pub fn readLine(arena: Allocator, io: Io, child: *Child) ![]const u8 {
     var buffer: [128]u8 = undefined;
     var reader = child.stdout.?.reader(io, &buffer);
     const line = try reader.interface.takeDelimiterExclusive('\n');
-    return alloc.dupe(u8, line);
+    return arena.dupe(u8, line);
 }
 
 pub fn writeLine(io: Io, line: []const u8) !void {

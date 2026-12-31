@@ -34,10 +34,10 @@ pub const Record = struct {
     incremental: bool = false,
 };
 
-pub fn load(alloc: Allocator, io: Io, path: []const u8) ?Record {
-    const bytes = Io.Dir.cwd().readFileAlloc(io, path, alloc, .limited(max_bytes)) catch
+pub fn load(arena: Allocator, io: Io, path: []const u8) ?Record {
+    const bytes = Io.Dir.cwd().readFileAlloc(io, path, arena, .limited(max_bytes)) catch
         return null;
-    const parsed = json.parseFromSliceLeaky(Record, alloc, bytes, .{
+    const parsed = json.parseFromSliceLeaky(Record, arena, bytes, .{
         .ignore_unknown_fields = true,
     }) catch return null;
     if (parsed.version != version) return null;
@@ -45,8 +45,8 @@ pub fn load(alloc: Allocator, io: Io, path: []const u8) ?Record {
     return parsed;
 }
 
-pub fn save(alloc: Allocator, io: Io, path: []const u8, rec: Record) !void {
-    const bytes = try json.Stringify.valueAlloc(alloc, rec, .{
+pub fn save(arena: Allocator, io: Io, path: []const u8, rec: Record) !void {
+    const bytes = try json.Stringify.valueAlloc(arena, rec, .{
         .whitespace = .indent_2,
         .emit_null_optional_fields = false,
     });
@@ -62,13 +62,13 @@ pub fn save(alloc: Allocator, io: Io, path: []const u8, rec: Record) !void {
 test "a record round trips" {
     var arena_state: ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
-    const alloc = arena_state.allocator();
+    const arena = arena_state.allocator();
     const io = testing.io;
 
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
-    const dir_path = try tmp.dir.realPathFileAlloc(io, ".", alloc);
-    const path = try Io.Dir.path.join(alloc, &.{ dir_path, "record.json" });
+    const dir_path = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    const path = try Io.Dir.path.join(arena, &.{ dir_path, "record.json" });
 
     const original: Record = .{
         .checkout = "/work/project",
@@ -76,9 +76,9 @@ test "a record round trips" {
         .created_ns = 1_700_000_000_000_000_000,
         .last_used_ns = 1_700_000_123_000_000_000,
     };
-    try save(alloc, io, path, original);
+    try save(arena, io, path, original);
 
-    const loaded = load(alloc, io, path) orelse return error.TestUnexpectedResult;
+    const loaded = load(arena, io, path) orelse return error.TestUnexpectedResult;
     try testing.expectEqualStrings(original.checkout, loaded.checkout);
     try testing.expectEqualStrings(original.repo.?, loaded.repo.?);
     try testing.expectEqual(original.created_ns, loaded.created_ns);
@@ -102,14 +102,14 @@ test "a missing record loads as null" {
 test "a record with another schema version is ignored" {
     var arena_state: ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
-    const alloc = arena_state.allocator();
+    const arena = arena_state.allocator();
     const io = testing.io;
 
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     const data = "{\"version\":2,\"checkout\":\"/x\"}";
     try tmp.dir.writeFile(io, .{ .sub_path = "record.json", .data = data });
-    const dir_path = try tmp.dir.realPathFileAlloc(io, ".", alloc);
-    const path = try Io.Dir.path.join(alloc, &.{ dir_path, "record.json" });
-    try testing.expect(load(alloc, io, path) == null);
+    const dir_path = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    const path = try Io.Dir.path.join(arena, &.{ dir_path, "record.json" });
+    try testing.expect(load(arena, io, path) == null);
 }

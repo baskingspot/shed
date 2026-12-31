@@ -166,7 +166,7 @@ const help_help =
 // ast-grep-ignore: public-struct-field-default -- request bag: tests override zig_exe and palette
 pub const Context = struct {
     io: Io,
-    alloc: Allocator,
+    arena: Allocator,
     env: *const EnvironMap,
     cwd: []const u8,
     self_exe: ?[]const u8,
@@ -176,10 +176,10 @@ pub const Context = struct {
 
 pub fn main(init: process.Init) !u8 {
     const io = init.io;
-    const alloc = init.arena.allocator();
+    const arena = init.arena.allocator();
 
-    const raw = try init.minimal.args.toSlice(alloc);
-    const argv = try alloc.alloc([]const u8, raw.len);
+    const raw = try init.minimal.args.toSlice(arena);
+    const argv = try arena.alloc([]const u8, raw.len);
     for (raw, 0..) |token, i| argv[i] = token;
 
     // stdx.stdio owns the buffered stdout and stderr streams; both must be
@@ -194,13 +194,13 @@ pub fn main(init: process.Init) !u8 {
         return 1;
     }
 
-    const cwd = process.currentPathAlloc(io, alloc) catch ".";
-    const self_exe = process.executablePathAlloc(io, alloc) catch null;
+    const cwd = process.currentPathAlloc(io, arena) catch ".";
+    const self_exe = process.executablePathAlloc(io, arena) catch null;
     const palette: term.Palette = .detect(.auto, io, .stdout(), init.environ_map);
 
     const ctx: Context = .{
         .io = io,
-        .alloc = alloc,
+        .arena = arena,
         .env = init.environ_map,
         .cwd = cwd,
         .self_exe = self_exe,
@@ -316,7 +316,7 @@ fn isZigName(base: []const u8) bool {
 fn runWrap(ctx: Context, args: []const []const u8, stderr: *Io.Writer) !u8 {
     return wrap.run(.{
         .io = ctx.io,
-        .alloc = ctx.alloc,
+        .arena = ctx.arena,
         .env = ctx.env,
         .cwd = ctx.cwd,
         .args = args,
@@ -328,12 +328,12 @@ fn runWrap(ctx: Context, args: []const []const u8, stderr: *Io.Writer) !u8 {
 }
 
 fn storeFor(ctx: Context) !Store {
-    const root = try Store.defaultRoot(ctx.alloc, ctx.env);
+    const root = try Store.defaultRoot(ctx.arena, ctx.env);
     const absolute = if (Io.Dir.path.isAbsolute(root))
         root
     else
-        try Io.Dir.path.resolveAlloc(ctx.alloc, &.{ ctx.cwd, root });
-    return .init(ctx.alloc, ctx.io, absolute);
+        try Io.Dir.path.resolveAlloc(ctx.arena, &.{ ctx.cwd, root });
+    return .init(ctx.arena, ctx.io, absolute);
 }
 
 fn runGc(ctx: Context, rest: []const []const u8, stdout: *Io.Writer, stderr: *Io.Writer) !u8 {
@@ -346,13 +346,13 @@ fn runGc(ctx: Context, rest: []const []const u8, stdout: *Io.Writer, stderr: *Io
 
     var store = try storeFor(ctx);
     try store.ensure();
-    const sweep_lock = (try store.tryAcquireSweepLock(ctx.alloc)) orelse {
+    const sweep_lock = (try store.tryAcquireSweepLock(ctx.arena)) orelse {
         try stderr.writeAll("shed gc: another collection is already running; try again later\n");
         return 1;
     };
     defer store.unlockFile(sweep_lock);
     const now_ns = wrap.wallNs(ctx.io);
-    const stats = try gc.collect(&store, ctx.alloc, opts, now_ns);
+    const stats = try gc.collect(&store, ctx.arena, opts, now_ns);
     if (!opts.dry_run) {
         store.markSwept() catch |err| log.debug("sweep stamp was not written: {t}", .{err});
     }
@@ -640,14 +640,14 @@ fn runDedupe(ctx: Context, rest: []const []const u8, stdout: *Io.Writer, stderr:
 
     var store = try storeFor(ctx);
     try store.ensure();
-    const sweep_lock = (try store.tryAcquireSweepLock(ctx.alloc)) orelse {
+    const sweep_lock = (try store.tryAcquireSweepLock(ctx.arena)) orelse {
         try stderr.writeAll(
             "shed dedupe: another collection is already running; try again later\n",
         );
         return 1;
     };
     defer store.unlockFile(sweep_lock);
-    const stats = try dedupe.run(&store, ctx.alloc, opts);
+    const stats = try dedupe.run(&store, ctx.arena, opts);
     if (stats.groups_linked == 0) {
         try stdout.print("no duplicate outputs across {d} scanned file{s}\n", .{
             stats.files_scanned,
@@ -768,21 +768,21 @@ fn collectStatus(
     policy: wrap.Policy,
     now_ns: i64,
 ) !StatusSnapshot {
-    const keys = try store.listKeys(ctx.alloc);
+    const keys = try store.listKeys(ctx.arena);
     var rows: ArrayList(StatusRow) = .empty;
     var row_buf: [32]u8 = undefined;
     var row_writer: Io.Writer = .fixed(&row_buf);
     var total: u64 = 0;
     var incomplete = false;
     for (keys) |key| {
-        const rec = store.readRecord(ctx.alloc, key);
-        const cache = try store.cacheDir(ctx.alloc, key);
-        const measured = measureStatusSize(ctx.alloc, ctx.io, cache);
+        const rec = store.readRecord(ctx.arena, key);
+        const cache = try store.cacheDir(ctx.arena, key);
+        const measured = measureStatusSize(ctx.arena, ctx.io, cache);
         if (!measured.complete) incomplete = true;
         total +|= measured.bytes;
 
         var busy = true;
-        if (try store.tryAcquireExclusiveLease(ctx.alloc, key)) |lease| {
+        if (try store.tryAcquireExclusiveLease(ctx.arena, key)) |lease| {
             var held = lease;
             held.release();
             busy = false;
@@ -802,11 +802,11 @@ fn collectStatus(
         }
 
         const last_used = if (rec) |r| r.last_used_ns else 0;
-        try rows.append(ctx.alloc, .{
+        try rows.append(ctx.arena, .{
             .key = key,
             .checkout = if (rec) |r| r.checkout else key,
-            .size_text = try allocSize(ctx.alloc, &row_writer, measured.bytes),
-            .age = try allocAge(ctx.alloc, &row_writer, now_ns, last_used),
+            .size_text = try allocSize(ctx.arena, &row_writer, measured.bytes),
+            .age = try allocAge(ctx.arena, &row_writer, now_ns, last_used),
             .state = state,
         });
     }
@@ -874,8 +874,8 @@ fn writeStatusTable(out: *Io.Writer, palette: term.Palette, rows: []const Status
     }
 }
 
-fn measureStatusSize(alloc: Allocator, io: Io, path: []const u8) tree.StatusSize {
-    return tree.statusSize(alloc, io, path) catch .{ .bytes = 0, .complete = false };
+fn measureStatusSize(arena: Allocator, io: Io, path: []const u8) tree.StatusSize {
+    return tree.statusSize(arena, io, path) catch .{ .bytes = 0, .complete = false };
 }
 
 fn statusRowLessThan(_: void, a: StatusRow, b: StatusRow) bool {
@@ -891,20 +891,20 @@ fn pastIdle(now_ns: i64, last_used_ns: i64, idle_days: u32) bool {
     return delta > idle_ns;
 }
 
-fn allocSize(alloc: Allocator, scratch: *Io.Writer, bytes: u64) ![]const u8 {
+fn allocSize(arena: Allocator, scratch: *Io.Writer, bytes: u64) ![]const u8 {
     scratch.end = 0;
     try formatSize(scratch, bytes);
-    return alloc.dupe(u8, scratch.buffered());
+    return arena.dupe(u8, scratch.buffered());
 }
 
-fn allocAge(alloc: Allocator, scratch: *Io.Writer, now_ns: i64, then_ns: i64) ![]const u8 {
+fn allocAge(arena: Allocator, scratch: *Io.Writer, now_ns: i64, then_ns: i64) ![]const u8 {
     scratch.end = 0;
     if (then_ns <= 0) {
         try scratch.writeAll("-");
     } else {
         try units.writeAge(scratch, now_ns, then_ns);
     }
-    return alloc.dupe(u8, scratch.buffered());
+    return arena.dupe(u8, scratch.buffered());
 }
 
 fn writeSpaces(writer: *Io.Writer, count: usize) !void {
@@ -940,19 +940,19 @@ fn writeSpaceSummary(
     out: *Io.Writer,
     global_max_size: u64,
 ) !void {
-    const alloc = ctx.alloc;
-    const p = try global.paths(alloc, store);
-    const shared_o = measureStatusSize(alloc, ctx.io, p.shared_o);
-    const shared_p = measureStatusSize(alloc, ctx.io, p.shared_p);
+    const arena = ctx.arena;
+    const p = try global.paths(arena, store);
+    const shared_o = measureStatusSize(arena, ctx.io, p.shared_o);
+    const shared_p = measureStatusSize(arena, ctx.io, p.shared_p);
     const shared_bytes = shared_o.bytes +| shared_p.bytes;
     const shared_complete = shared_o.complete and shared_p.complete;
-    const tools = measureStatusSize(alloc, ctx.io, p.tools);
-    const runs = measureStatusSize(alloc, ctx.io, p.runs);
-    const trash_path = try Io.Dir.path.join(alloc, &.{ p.root, ".trash" });
+    const tools = measureStatusSize(arena, ctx.io, p.tools);
+    const runs = measureStatusSize(arena, ctx.io, p.runs);
+    const trash_path = try Io.Dir.path.join(arena, &.{ p.root, ".trash" });
     const trash_present = tree.exists(ctx.io, trash_path);
-    const trash = measureStatusSize(alloc, ctx.io, trash_path);
-    const store_dir = try store.storeDir(alloc);
-    const store_bytes = measureStatusSize(alloc, ctx.io, store_dir);
+    const trash = measureStatusSize(arena, ctx.io, trash_path);
+    const store_dir = try store.storeDir(arena);
+    const store_bytes = measureStatusSize(arena, ctx.io, store_dir);
     const global_incomplete = !shared_complete or !tools.complete or !runs.complete or
         (trash_present and !trash.complete);
 
@@ -1012,10 +1012,10 @@ fn runSetup(ctx: Context, rest: []const []const u8, stdout: *Io.Writer, stderr: 
         try stderr.writeAll("shed setup: cannot find this executable's path\n");
         return 1;
     };
-    const bin = try store.binDir(ctx.alloc);
+    const bin = try store.binDir(ctx.arena);
     try Io.Dir.cwd().createDirPath(ctx.io, bin);
     const exe_name: []const u8 = if (builtin.os.tag == .windows) "zig.exe" else "zig";
-    const link_path = try Io.Dir.path.join(ctx.alloc, &.{ bin, exe_name });
+    const link_path = try Io.Dir.path.join(ctx.arena, &.{ bin, exe_name });
     Io.Dir.cwd().deleteFile(ctx.io, link_path) catch |err| {
         log.debug("old shim link was not removed: {t}", .{err});
     };
@@ -1034,9 +1034,9 @@ fn runSetup(ctx: Context, rest: []const []const u8, stdout: *Io.Writer, stderr: 
 test "help prints usage and succeeds" {
     var arena_state: ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
-    const alloc = arena_state.allocator();
+    const arena = arena_state.allocator();
     const io = testing.io;
-    var env: EnvironMap = .init(alloc);
+    var env: EnvironMap = .init(arena);
 
     var out_buf: [8192]u8 = undefined;
     var out_writer: Io.Writer = .fixed(&out_buf);
@@ -1045,7 +1045,7 @@ test "help prints usage and succeeds" {
 
     const code = try runCli(.{
         .io = io,
-        .alloc = alloc,
+        .arena = arena,
         .env = &env,
         .cwd = "/",
         .self_exe = null,
@@ -1065,9 +1065,9 @@ test "help prints usage and succeeds" {
 test "command help is specific to the command" {
     var arena_state: ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
-    const alloc = arena_state.allocator();
+    const arena = arena_state.allocator();
     const io = testing.io;
-    var env: EnvironMap = .init(alloc);
+    var env: EnvironMap = .init(arena);
 
     var out_buf: [4096]u8 = undefined;
     var out_writer: Io.Writer = .fixed(&out_buf);
@@ -1076,7 +1076,7 @@ test "command help is specific to the command" {
 
     const code = try runCli(.{
         .io = io,
-        .alloc = alloc,
+        .arena = arena,
         .env = &env,
         .cwd = "/",
         .self_exe = null,
@@ -1090,9 +1090,9 @@ test "command help is specific to the command" {
 test "help status prints status help" {
     var arena_state: ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
-    const alloc = arena_state.allocator();
+    const arena = arena_state.allocator();
     const io = testing.io;
-    var env: EnvironMap = .init(alloc);
+    var env: EnvironMap = .init(arena);
 
     var out_buf: [4096]u8 = undefined;
     var out_writer: Io.Writer = .fixed(&out_buf);
@@ -1101,7 +1101,7 @@ test "help status prints status help" {
 
     const code = try runCli(.{
         .io = io,
-        .alloc = alloc,
+        .arena = arena,
         .env = &env,
         .cwd = "/",
         .self_exe = null,
@@ -1114,9 +1114,9 @@ test "help status prints status help" {
 test "unknown command fails" {
     var arena_state: ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
-    const alloc = arena_state.allocator();
+    const arena = arena_state.allocator();
     const io = testing.io;
-    var env: EnvironMap = .init(alloc);
+    var env: EnvironMap = .init(arena);
 
     var out_buf: [1024]u8 = undefined;
     var out_writer: Io.Writer = .fixed(&out_buf);
@@ -1125,7 +1125,7 @@ test "unknown command fails" {
 
     const code = try runCli(.{
         .io = io,
-        .alloc = alloc,
+        .arena = arena,
         .env = &env,
         .cwd = "/",
         .self_exe = null,
@@ -1142,9 +1142,9 @@ test "unknown command fails" {
 test "gc errors quote the option and point at gc help" {
     var arena_state: ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
-    const alloc = arena_state.allocator();
+    const arena = arena_state.allocator();
     const io = testing.io;
-    var env: EnvironMap = .init(alloc);
+    var env: EnvironMap = .init(arena);
 
     var out_buf: [1024]u8 = undefined;
     var out_writer: Io.Writer = .fixed(&out_buf);
@@ -1153,7 +1153,7 @@ test "gc errors quote the option and point at gc help" {
 
     const code = try runCli(.{
         .io = io,
-        .alloc = alloc,
+        .arena = arena,
         .env = &env,
         .cwd = "/",
         .self_exe = null,
@@ -1172,7 +1172,7 @@ test "gc errors quote the option and point at gc help" {
     err_writer.end = 0;
     const bad = try runCli(.{
         .io = io,
-        .alloc = alloc,
+        .arena = arena,
         .env = &env,
         .cwd = "/",
         .self_exe = null,
@@ -1187,21 +1187,21 @@ test "gc errors quote the option and point at gc help" {
 test "gc --dry-run reports a gone checkout" {
     var arena_state: ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
-    const alloc = arena_state.allocator();
+    const arena = arena_state.allocator();
     const io = testing.io;
 
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
-    const root = try tmp.dir.realPathFileAlloc(io, ".", alloc);
-    const store_root = try Io.Dir.path.join(alloc, &.{ root, "shed" });
-    var env: EnvironMap = .init(alloc);
+    const root = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    const store_root = try Io.Dir.path.join(arena, &.{ root, "shed" });
+    var env: EnvironMap = .init(arena);
     try env.put("SHED_CACHE_DIR", store_root);
     try env.put("SHED_NO_GC", "1");
 
-    var store: Store = .init(alloc, io, store_root);
+    var store: Store = .init(arena, io, store_root);
     try store.ensure();
-    const gone = try Io.Dir.path.join(alloc, &.{ root, "gone" });
-    const key = try Store.keyFor(alloc, gone);
+    const gone = try Io.Dir.path.join(arena, &.{ root, "gone" });
+    const key = try Store.keyFor(arena, gone);
     var lease = try store.acquireSharedLease(key);
     lease.release();
     try store.writeRecord(key, .{
@@ -1216,7 +1216,7 @@ test "gc --dry-run reports a gone checkout" {
     var err_writer: Io.Writer = .fixed(&err_buf);
     const code = try runCli(.{
         .io = io,
-        .alloc = alloc,
+        .arena = arena,
         .env = &env,
         .cwd = root,
         .self_exe = null,
@@ -1234,31 +1234,31 @@ test "gc --dry-run reports a gone checkout" {
         "global budget:",
     ) == null);
     try testing.expect(mem.find(u8, out_writer.buffered(), "global: ") == null);
-    try testing.expect(tree.exists(io, try store.entryDir(alloc, key)));
+    try testing.expect(tree.exists(io, try store.entryDir(arena, key)));
 }
 
 test "status lists managed caches and apparent layer bytes" {
     var arena_state: ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
-    const alloc = arena_state.allocator();
+    const arena = arena_state.allocator();
     const io = testing.io;
 
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
-    const root = try tmp.dir.realPathFileAlloc(io, ".", alloc);
-    const store_root = try Io.Dir.path.join(alloc, &.{ root, "shed" });
-    var env: EnvironMap = .init(alloc);
+    const root = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    const store_root = try Io.Dir.path.join(arena, &.{ root, "shed" });
+    var env: EnvironMap = .init(arena);
     try env.put("SHED_CACHE_DIR", store_root);
     try env.put("SHED_NO_GC", "1");
 
-    var store: Store = .init(alloc, io, store_root);
+    var store: Store = .init(arena, io, store_root);
     try store.ensure();
-    const p = try global.paths(alloc, &store);
-    try writeTestFile(alloc, io, p.shared_o, "a", "abc");
-    try writeTestFile(alloc, io, p.shared_p, "b", "defg");
-    try writeTestFile(alloc, io, p.tools, "id/h/c", "12345");
-    try writeTestFile(alloc, io, p.runs, "run/f", "123456");
-    try writeTestFile(alloc, io, try store.storeDir(alloc), "ab/blob", "12345678");
+    const p = try global.paths(arena, &store);
+    try writeTestFile(arena, io, p.shared_o, "a", "abc");
+    try writeTestFile(arena, io, p.shared_p, "b", "defg");
+    try writeTestFile(arena, io, p.tools, "id/h/c", "12345");
+    try writeTestFile(arena, io, p.runs, "run/f", "123456");
+    try writeTestFile(arena, io, try store.storeDir(arena), "ab/blob", "12345678");
 
     var out_buf: [4096]u8 = undefined;
     var out_writer: Io.Writer = .fixed(&out_buf);
@@ -1266,7 +1266,7 @@ test "status lists managed caches and apparent layer bytes" {
     var err_writer: Io.Writer = .fixed(&err_buf);
     const code = try runCli(.{
         .io = io,
-        .alloc = alloc,
+        .arena = arena,
         .env = &env,
         .cwd = root,
         .self_exe = null,
@@ -1291,13 +1291,13 @@ test "status lists managed caches and apparent layer bytes" {
     try testing.expect(mem.find(u8, out_writer.buffered(), store_root) != null);
     try testing.expect(mem.find(u8, out_writer.buffered(), "no managed caches") != null);
 
-    const trash_dir = try Io.Dir.path.join(alloc, &.{ p.root, ".trash" });
-    try writeTestFile(alloc, io, trash_dir, "leftover", "ab");
+    const trash_dir = try Io.Dir.path.join(arena, &.{ p.root, ".trash" });
+    try writeTestFile(arena, io, trash_dir, "leftover", "ab");
     try env.put("SHED_GLOBAL_MAX_SIZE", "1G");
     out_writer.end = 0;
     const budget_code = try runCli(.{
         .io = io,
-        .alloc = alloc,
+        .arena = arena,
         .env = &env,
         .cwd = root,
         .self_exe = null,
@@ -1318,22 +1318,22 @@ test "status lists managed caches and apparent layer bytes" {
 test "status reports unreadable global layers incomplete" {
     var arena_state: ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
-    const alloc = arena_state.allocator();
+    const arena = arena_state.allocator();
     const io = testing.io;
 
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
-    const root = try tmp.dir.realPathFileAlloc(io, ".", alloc);
-    const store_root = try Io.Dir.path.join(alloc, &.{ root, "shed" });
-    var env: EnvironMap = .init(alloc);
+    const root = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    const store_root = try Io.Dir.path.join(arena, &.{ root, "shed" });
+    var env: EnvironMap = .init(arena);
     try env.put("SHED_CACHE_DIR", store_root);
     try env.put("SHED_NO_GC", "1");
 
-    var store: Store = .init(alloc, io, store_root);
+    var store: Store = .init(arena, io, store_root);
     try store.ensure();
-    const p = try global.paths(alloc, &store);
-    try writeTestFile(alloc, io, p.runs, "run/f", "123456");
-    const nested = try Io.Dir.path.join(alloc, &.{ p.runs, "run", "work", "work" });
+    const p = try global.paths(arena, &store);
+    try writeTestFile(arena, io, p.runs, "run/f", "123456");
+    const nested = try Io.Dir.path.join(arena, &.{ p.runs, "run", "work", "work" });
     try Io.Dir.cwd().createDirPath(io, nested);
     try Io.Dir.cwd().setFilePermissions(io, nested, .fromMode(0o000), .{});
     defer Io.Dir.cwd().setFilePermissions(io, nested, .fromMode(0o700), .{}) catch {};
@@ -1344,7 +1344,7 @@ test "status reports unreadable global layers incomplete" {
     var err_writer: Io.Writer = .fixed(&err_buf);
     const code = try runCli(.{
         .io = io,
-        .alloc = alloc,
+        .arena = arena,
         .env = &env,
         .cwd = root,
         .self_exe = null,
@@ -1362,36 +1362,36 @@ test "status reports unreadable global layers incomplete" {
 test "status puts state before checkout and distinguishes idle from in use" {
     var arena_state: ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
-    const alloc = arena_state.allocator();
+    const arena = arena_state.allocator();
     const io = testing.io;
     const now_ns = wrap.wallNs(io);
 
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
-    const root = try tmp.dir.realPathFileAlloc(io, ".", alloc);
-    const store_root = try Io.Dir.path.join(alloc, &.{ root, "shed" });
-    var env: EnvironMap = .init(alloc);
+    const root = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    const store_root = try Io.Dir.path.join(arena, &.{ root, "shed" });
+    var env: EnvironMap = .init(arena);
     try env.put("SHED_CACHE_DIR", store_root);
     try env.put("SHED_NO_GC", "1");
     try env.put("SHED_MAX_SIZE", "1G");
     try env.put("SHED_IDLE_DAYS", "14");
 
-    var store: Store = .init(alloc, io, store_root);
+    var store: Store = .init(arena, io, store_root);
     try store.ensure();
 
-    const live = try Io.Dir.path.join(alloc, &.{ root, "live" });
-    const idle = try Io.Dir.path.join(alloc, &.{ root, "idle" });
-    const gone = try Io.Dir.path.join(alloc, &.{ root, "gone" });
-    const busy = try Io.Dir.path.join(alloc, &.{ root, "busy" });
+    const live = try Io.Dir.path.join(arena, &.{ root, "live" });
+    const idle = try Io.Dir.path.join(arena, &.{ root, "idle" });
+    const gone = try Io.Dir.path.join(arena, &.{ root, "gone" });
+    const busy = try Io.Dir.path.join(arena, &.{ root, "busy" });
     try Io.Dir.cwd().createDirPath(io, live);
     try Io.Dir.cwd().createDirPath(io, idle);
     try Io.Dir.cwd().createDirPath(io, busy);
 
-    const live_key = try Store.keyFor(alloc, live);
-    const idle_key = try Store.keyFor(alloc, idle);
-    const gone_key = try Store.keyFor(alloc, gone);
-    const busy_key = try Store.keyFor(alloc, busy);
-    const no_record_key = try Store.keyFor(alloc, "/work/no-record");
+    const live_key = try Store.keyFor(arena, live);
+    const idle_key = try Store.keyFor(arena, idle);
+    const gone_key = try Store.keyFor(arena, gone);
+    const busy_key = try Store.keyFor(arena, busy);
+    const no_record_key = try Store.keyFor(arena, "/work/no-record");
 
     var lease = try store.acquireSharedLease(live_key);
     lease.release();
@@ -1430,7 +1430,7 @@ test "status puts state before checkout and distinguishes idle from in use" {
     var err_writer: Io.Writer = .fixed(&err_buf);
     const code = try runCli(.{
         .io = io,
-        .alloc = alloc,
+        .arena = arena,
         .env = &env,
         .cwd = root,
         .self_exe = null,
@@ -1458,7 +1458,7 @@ test "status puts state before checkout and distinguishes idle from in use" {
     out_writer.end = 0;
     const tty_code = try runCli(.{
         .io = io,
-        .alloc = alloc,
+        .arena = arena,
         .env = &env,
         .cwd = root,
         .self_exe = null,
@@ -1526,13 +1526,13 @@ test "gc exit code is nonzero only when global collection failed" {
 }
 
 fn writeTestFile(
-    alloc: Allocator,
+    arena: Allocator,
     io: Io,
     base: []const u8,
     rel: []const u8,
     data: []const u8,
 ) !void {
-    const path = try Io.Dir.path.join(alloc, &.{ base, rel });
+    const path = try Io.Dir.path.join(arena, &.{ base, rel });
     const parent = Io.Dir.path.dirname(path) orelse base;
     try Io.Dir.cwd().createDirPath(io, parent);
     try Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = data });

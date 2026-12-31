@@ -110,15 +110,15 @@ pub const Paths = struct {
     view: []const u8,
 };
 
-pub fn paths(alloc: Allocator, store: *const Store) !Paths {
-    const root = try Io.Dir.path.join(alloc, &.{ store.root, "global", "v2" });
-    const shared = try Io.Dir.path.join(alloc, &.{ root, "shared" });
-    const shared_o = try Io.Dir.path.join(alloc, &.{ shared, "o" });
-    const shared_p = try Io.Dir.path.join(alloc, &.{ shared, "p" });
-    const tools = try Io.Dir.path.join(alloc, &.{ root, "tools" });
-    const runs = try Io.Dir.path.join(alloc, &.{ root, "runs" });
-    const generation_lease = try Io.Dir.path.join(alloc, &.{ root, generation_lease_name });
-    const view = try Io.Dir.path.join(alloc, &.{ root, "view" });
+pub fn paths(arena: Allocator, store: *const Store) !Paths {
+    const root = try Io.Dir.path.join(arena, &.{ store.root, "global", "v2" });
+    const shared = try Io.Dir.path.join(arena, &.{ root, "shared" });
+    const shared_o = try Io.Dir.path.join(arena, &.{ shared, "o" });
+    const shared_p = try Io.Dir.path.join(arena, &.{ shared, "p" });
+    const tools = try Io.Dir.path.join(arena, &.{ root, "tools" });
+    const runs = try Io.Dir.path.join(arena, &.{ root, "runs" });
+    const generation_lease = try Io.Dir.path.join(arena, &.{ root, generation_lease_name });
+    const view = try Io.Dir.path.join(arena, &.{ root, "view" });
     return .{
         .root = root,
         .shared = shared,
@@ -131,26 +131,26 @@ pub fn paths(alloc: Allocator, store: *const Store) !Paths {
     };
 }
 
-pub fn viewDir(alloc: Allocator, store: *const Store) ![]const u8 {
-    const p = try paths(alloc, store);
+pub fn viewDir(arena: Allocator, store: *const Store) ![]const u8 {
+    const p = try paths(arena, store);
     return p.view;
 }
 
 /// The directory name for a Zig executable: BLAKE3 of its real path. Nix store
 /// builds of Zig get distinct ids even when they share a version string.
-pub fn toolId(alloc: Allocator, io: Io, zig_exe: []const u8) ![]const u8 {
-    const real = Io.Dir.cwd().realPathFileAlloc(io, zig_exe, alloc) catch zig_exe;
+pub fn toolId(arena: Allocator, io: Io, zig_exe: []const u8) ![]const u8 {
+    const real = Io.Dir.cwd().realPathFileAlloc(io, zig_exe, arena) catch zig_exe;
     var digest: [32]u8 = undefined;
     Blake3.hash(real, &digest, .{});
     const hex = fmt.bytesToHex(digest, .lower);
-    return alloc.dupe(u8, &hex);
+    return arena.dupe(u8, &hex);
 }
 
 /// Whether the private overlay is allowed. An explicit `ZIG_GLOBAL_CACHE_DIR`
 /// outside the default `~/.cache/zig` is respected as-is for test harnesses.
 /// `SHED_GLOBAL_CACHE=off` disables the overlay. Non-Linux has no overlay path.
 pub fn overlayEnabled(
-    alloc: Allocator,
+    arena: Allocator,
     env: *const EnvironMap,
     cwd: []const u8,
 ) bool {
@@ -161,35 +161,35 @@ pub fn overlayEnabled(
             ascii.eqlIgnoreCase(value, "false") or
             ascii.eqlIgnoreCase(value, "no")) return false;
     }
-    const default_dir = defaultGlobalCache(alloc, env, cwd) orelse return false;
+    const default_dir = defaultGlobalCache(arena, env, cwd) orelse return false;
     if (env.get("ZIG_GLOBAL_CACHE_DIR")) |raw| {
         if (raw.len > 0) {
-            const explicit = makeAbsolute(alloc, cwd, raw) catch return false;
+            const explicit = makeAbsolute(arena, cwd, raw) catch return false;
             if (!pathUnder(explicit, default_dir)) return false;
         }
     }
     return true;
 }
 
-fn defaultGlobalCache(alloc: Allocator, env: *const EnvironMap, cwd: []const u8) ?[]const u8 {
+fn defaultGlobalCache(arena: Allocator, env: *const EnvironMap, cwd: []const u8) ?[]const u8 {
     if (env.get("XDG_CACHE_HOME")) |cache_home| {
         if (cache_home.len > 0) {
-            const joined = Io.Dir.path.join(alloc, &.{ cache_home, "zig" }) catch return null;
-            return makeAbsolute(alloc, cwd, joined) catch null;
+            const joined = Io.Dir.path.join(arena, &.{ cache_home, "zig" }) catch return null;
+            return makeAbsolute(arena, cwd, joined) catch null;
         }
     }
     if (env.get("HOME")) |home| {
         if (home.len > 0) {
-            const joined = Io.Dir.path.join(alloc, &.{ home, ".cache", "zig" }) catch return null;
-            return makeAbsolute(alloc, cwd, joined) catch null;
+            const joined = Io.Dir.path.join(arena, &.{ home, ".cache", "zig" }) catch return null;
+            return makeAbsolute(arena, cwd, joined) catch null;
         }
     }
     return null;
 }
 
-fn makeAbsolute(alloc: Allocator, cwd: []const u8, path: []const u8) ![]const u8 {
-    if (Io.Dir.path.isAbsolute(path)) return Io.Dir.path.resolveAlloc(alloc, &.{path});
-    return Io.Dir.path.resolveAlloc(alloc, &.{ cwd, path });
+fn makeAbsolute(arena: Allocator, cwd: []const u8, path: []const u8) ![]const u8 {
+    if (Io.Dir.path.isAbsolute(path)) return Io.Dir.path.resolveAlloc(arena, &.{path});
+    return Io.Dir.path.resolveAlloc(arena, &.{ cwd, path });
 }
 
 fn pathUnder(path: []const u8, base: []const u8) bool {
@@ -199,7 +199,7 @@ fn pathUnder(path: []const u8, base: []const u8) bool {
 }
 
 pub const Run = struct {
-    alloc: Allocator,
+    arena: Allocator,
     io: Io,
     store: *Store,
     tool_id: []const u8,
@@ -217,13 +217,13 @@ pub const Run = struct {
     pub fn finish(self: *Run, exit_code: u8) void {
         defer self.releaseLeases();
         if (self.mounted and builtin.os.tag == .linux) {
-            if (self.alloc.dupeSentinel(u8, self.view_dir, 0)) |view_z| {
+            if (self.arena.dupeSentinel(u8, self.view_dir, 0)) |view_z| {
                 _ = linux.umount2(view_z.ptr, linux.MNT.DETACH);
             } else |_| {}
             self.mounted = false;
         }
         promote(
-            self.alloc,
+            self.arena,
             self.io,
             self.store,
             self.tool_id,
@@ -232,7 +232,7 @@ pub const Run = struct {
         ) catch |err| {
             log.debug("global cache promote failed: {t}", .{err});
         };
-        cleanupRun(self.alloc, self.io, self.run_dir);
+        cleanupRun(self.arena, self.io, self.run_dir);
     }
 
     fn releaseLeases(self: *Run) void {
@@ -241,8 +241,8 @@ pub const Run = struct {
     }
 };
 
-fn acquireGenerationLease(alloc: Allocator, store: *Store) !Store.Lease {
-    const p = try paths(alloc, store);
+fn acquireGenerationLease(arena: Allocator, store: *Store) !Store.Lease {
+    const p = try paths(arena, store);
     try Io.Dir.cwd().createDirPath(store.io, p.runs);
     const file = try Io.Dir.cwd().createFile(store.io, p.generation_lease, .{
         .read = true,
@@ -254,8 +254,8 @@ fn acquireGenerationLease(alloc: Allocator, store: *Store) !Store.Lease {
 
 /// Try to exclude every v2 run from the generation. The stable lease file is
 /// outside both reset targets, so no extra acquisition coordination is needed.
-pub fn tryAcquireGenerationLease(alloc: Allocator, store: *Store) !?Store.Lease {
-    const p = try paths(alloc, store);
+pub fn tryAcquireGenerationLease(arena: Allocator, store: *Store) !?Store.Lease {
+    const p = try paths(arena, store);
     try Io.Dir.cwd().createDirPath(store.io, p.runs);
     const file = try Io.Dir.cwd().createFile(store.io, p.generation_lease, .{
         .read = true,
@@ -272,8 +272,8 @@ pub fn tryAcquireGenerationLease(alloc: Allocator, store: *Store) !?Store.Lease 
 
 /// Try to exclude a running process from its published run directory. A
 /// missing lease is an error, so the caller can distinguish stale debris.
-pub fn tryAcquireRunLease(alloc: Allocator, io: Io, run_dir: []const u8) !?Store.Lease {
-    const path = try Io.Dir.path.join(alloc, &.{ run_dir, run_lease_name });
+pub fn tryAcquireRunLease(arena: Allocator, io: Io, run_dir: []const u8) !?Store.Lease {
+    const path = try Io.Dir.path.join(arena, &.{ run_dir, run_lease_name });
     const file = try Io.Dir.cwd().openFile(io, path, .{ .mode = .read_write });
     errdefer file.close(io);
     const locked = try file.tryLock(io, .exclusive);
@@ -300,23 +300,23 @@ const PublishedRun = struct {
     lease: Store.Lease,
 };
 
-fn publishRun(alloc: Allocator, io: Io, p: Paths) !PublishedRun {
+fn publishRun(arena: Allocator, io: Io, p: Paths) !PublishedRun {
     var random: [16]u8 = undefined;
     io.random(&random);
-    const run_name = try alloc.dupe(u8, &fmt.bytesToHex(random, .lower));
-    const temp_name = try alloc.print("{s}{s}", .{ run_temp_prefix, run_name });
-    const temp_dir = try Io.Dir.path.join(alloc, &.{ p.runs, temp_name });
-    const run_dir = try Io.Dir.path.join(alloc, &.{ p.runs, run_name });
-    const temp_upper = try Io.Dir.path.join(alloc, &.{ temp_dir, "upper" });
-    const temp_work = try Io.Dir.path.join(alloc, &.{ temp_dir, "work" });
-    const upper_dir = try Io.Dir.path.join(alloc, &.{ run_dir, "upper" });
-    const work_dir = try Io.Dir.path.join(alloc, &.{ run_dir, "work" });
-    errdefer cleanupRun(alloc, io, temp_dir);
+    const run_name = try arena.dupe(u8, &fmt.bytesToHex(random, .lower));
+    const temp_name = try arena.print("{s}{s}", .{ run_temp_prefix, run_name });
+    const temp_dir = try Io.Dir.path.join(arena, &.{ p.runs, temp_name });
+    const run_dir = try Io.Dir.path.join(arena, &.{ p.runs, run_name });
+    const temp_upper = try Io.Dir.path.join(arena, &.{ temp_dir, "upper" });
+    const temp_work = try Io.Dir.path.join(arena, &.{ temp_dir, "work" });
+    const upper_dir = try Io.Dir.path.join(arena, &.{ run_dir, "upper" });
+    const work_dir = try Io.Dir.path.join(arena, &.{ run_dir, "work" });
+    errdefer cleanupRun(arena, io, temp_dir);
 
     const cwd = Io.Dir.cwd();
     try cwd.createDirPath(io, temp_upper);
     try cwd.createDirPath(io, temp_work);
-    const lease_path = try Io.Dir.path.join(alloc, &.{ temp_dir, run_lease_name });
+    const lease_path = try Io.Dir.path.join(arena, &.{ temp_dir, run_lease_name });
     var lease = try acquireRunLease(io, lease_path);
     errdefer lease.release();
 
@@ -330,14 +330,14 @@ fn publishRun(alloc: Allocator, io: Io, p: Paths) !PublishedRun {
     };
 }
 
-fn prepareRun(alloc: Allocator, io: Io, store: *Store, tool_id: []const u8) !Run {
-    const p = try paths(alloc, store);
-    var generation_lease = try acquireGenerationLease(alloc, store);
+fn prepareRun(arena: Allocator, io: Io, store: *Store, tool_id: []const u8) !Run {
+    const p = try paths(arena, store);
+    var generation_lease = try acquireGenerationLease(arena, store);
     errdefer generation_lease.release();
-    const published = try publishRun(alloc, io, p);
+    const published = try publishRun(arena, io, p);
 
     return .{
-        .alloc = alloc,
+        .arena = arena,
         .io = io,
         .store = store,
         .tool_id = tool_id,
@@ -354,20 +354,20 @@ fn prepareRun(alloc: Allocator, io: Io, store: *Store, tool_id: []const u8) !Run
 /// Create the cold layout and a run directory, then mount the private overlay
 /// view. Must run on Linux in the process that will spawn Zig.
 pub fn begin(
-    alloc: Allocator,
+    arena: Allocator,
     io: Io,
     store: *Store,
     zig_exe: []const u8,
 ) !Run {
     if (builtin.os.tag != .linux) return error.OverlayUnsupported;
-    const tool_id = try toolId(alloc, io, zig_exe);
-    var active = try prepareRun(alloc, io, store, tool_id);
+    const tool_id = try toolId(arena, io, zig_exe);
+    var active = try prepareRun(arena, io, store, tool_id);
     errdefer active.finish(1);
-    try ensureLayout(alloc, io, store, tool_id);
+    try ensureLayout(arena, io, store, tool_id);
 
-    const p = try paths(alloc, store);
-    const tool_dir = try Io.Dir.path.join(alloc, &.{ p.tools, tool_id });
-    try mountOverlay(alloc, io, p.view, tool_dir, p.shared, active.upper_dir, active.work_dir);
+    const p = try paths(arena, store);
+    const tool_dir = try Io.Dir.path.join(arena, &.{ p.tools, tool_id });
+    try mountOverlay(arena, io, p.view, tool_dir, p.shared, active.upper_dir, active.work_dir);
     active.mounted = true;
     return active;
 }
@@ -375,28 +375,28 @@ pub fn begin(
 /// Create the directories for a cold layout. V2 never reads the legacy
 /// global cache, so an interrupted reset can safely leave any subset missing.
 pub fn ensureLayout(
-    alloc: Allocator,
+    arena: Allocator,
     io: Io,
     store: *Store,
     tool_id: []const u8,
 ) !void {
-    const p = try paths(alloc, store);
+    const p = try paths(arena, store);
     const cwd = Io.Dir.cwd();
     // shared/o must exist before the mount. Otherwise the run gets a private
     // upper o/ and can see a neighbour's manifest without its output.
     try cwd.createDirPath(io, p.shared_o);
     try cwd.createDirPath(io, p.shared_p);
-    const tool_dir = try Io.Dir.path.join(alloc, &.{ p.tools, tool_id });
-    try ensureToolDirs(alloc, io, tool_dir);
+    const tool_dir = try Io.Dir.path.join(arena, &.{ p.tools, tool_id });
+    try ensureToolDirs(arena, io, tool_dir);
     try cwd.createDirPath(io, p.runs);
     try cwd.createDirPath(io, p.view);
 }
 
-fn ensureToolDirs(alloc: Allocator, io: Io, tool_dir: []const u8) !void {
+fn ensureToolDirs(arena: Allocator, io: Io, tool_dir: []const u8) !void {
     const cwd = Io.Dir.cwd();
-    try cwd.createDirPath(io, try Io.Dir.path.join(alloc, &.{ tool_dir, "h" }));
-    try cwd.createDirPath(io, try Io.Dir.path.join(alloc, &.{ tool_dir, "z" }));
-    try cwd.createDirPath(io, try Io.Dir.path.join(alloc, &.{ tool_dir, "b" }));
+    try cwd.createDirPath(io, try Io.Dir.path.join(arena, &.{ tool_dir, "h" }));
+    try cwd.createDirPath(io, try Io.Dir.path.join(arena, &.{ tool_dir, "z" }));
+    try cwd.createDirPath(io, try Io.Dir.path.join(arena, &.{ tool_dir, "b" }));
 }
 
 const CopyOptions = struct {
@@ -404,7 +404,7 @@ const CopyOptions = struct {
 };
 
 fn copyTreeReflink(
-    alloc: Allocator,
+    arena: Allocator,
     io: Io,
     src_root: []const u8,
     dest_root: []const u8,
@@ -415,11 +415,11 @@ fn copyTreeReflink(
     var dir = try cwd.openDir(io, src_root, .{ .iterate = true });
     defer dir.close(io);
 
-    var walker = try dir.walk(alloc);
+    var walker = try dir.walk(arena);
     defer walker.deinit();
     while (try walker.next(io)) |entry| {
-        const src = try Io.Dir.path.join(alloc, &.{ src_root, entry.path });
-        const dest = try Io.Dir.path.join(alloc, &.{ dest_root, entry.path });
+        const src = try Io.Dir.path.join(arena, &.{ src_root, entry.path });
+        const dest = try Io.Dir.path.join(arena, &.{ dest_root, entry.path });
         switch (entry.kind) {
             .directory => try cwd.createDirPath(io, dest),
             .file => {
@@ -501,7 +501,7 @@ fn copyBytes(io: Io, src: Io.File, dest: Io.File) !void {
 }
 
 fn mountOverlay(
-    alloc: Allocator,
+    arena: Allocator,
     io: Io,
     view: []const u8,
     tools: []const u8,
@@ -518,9 +518,9 @@ fn mountOverlay(
     try writeProcFile(io, "/proc/self/setgroups", "deny\n");
     // Identity keeps normal file permissions intact. The namespace still
     // grants the capabilities needed for this private mount before exec.
-    const uid_map = try alloc.print("{d} {d} 1\n", .{ euid, euid });
+    const uid_map = try arena.print("{d} {d} 1\n", .{ euid, euid });
     try writeProcFile(io, "/proc/self/uid_map", uid_map);
-    const gid_map = try alloc.print("{d} {d} 1\n", .{ egid, egid });
+    const gid_map = try arena.print("{d} {d} 1\n", .{ egid, egid });
     try writeProcFile(io, "/proc/self/gid_map", gid_map);
 
     const unshare_mount = linux.unshare(linux.CLONE.NEWNS);
@@ -529,12 +529,12 @@ fn mountOverlay(
     const make_private = linux.mount(null, "/", null, linux.MS.REC | linux.MS.PRIVATE, 0);
     if (linux.errno(make_private) != .SUCCESS) return error.MountPrivateFailed;
 
-    const opts = try alloc.print(
+    const opts = try arena.print(
         "lowerdir={s}:{s},upperdir={s},workdir={s},userxattr",
         .{ tools, shared, upper, work },
     );
-    const opts_z = try alloc.dupeSentinel(u8, opts, 0);
-    const view_z = try alloc.dupeSentinel(u8, view, 0);
+    const opts_z = try arena.dupeSentinel(u8, opts, 0);
+    const view_z = try arena.dupeSentinel(u8, view, 0);
     const mounted = linux.mount(
         "overlay",
         view_z.ptr,
@@ -553,18 +553,18 @@ fn writeProcFile(io: Io, path: []const u8, data: []const u8) !void {
 /// copied to a fresh temp path before an atomic non-replacing rename, because
 /// overlayfs tags directories created in the upper layer with its own xattrs.
 pub fn promote(
-    alloc: Allocator,
+    arena: Allocator,
     io: Io,
     store: *Store,
     tool_id: []const u8,
     upper_dir: []const u8,
     exit_code: u8,
 ) !void {
-    return promoteWithOptions(alloc, io, store, tool_id, upper_dir, exit_code, .{});
+    return promoteWithOptions(arena, io, store, tool_id, upper_dir, exit_code, .{});
 }
 
 fn promoteWithOptions(
-    alloc: Allocator,
+    arena: Allocator,
     io: Io,
     store: *Store,
     tool_id: []const u8,
@@ -576,39 +576,39 @@ fn promoteWithOptions(
     // manifest that was never finalized. Never publish any of it: a partial
     // `o/<digest>` in the shared lower layer would poison later hits.
     if (exit_code != 0) return;
-    const p = try paths(alloc, store);
-    const tool_dir = try Io.Dir.path.join(alloc, &.{ p.tools, tool_id });
-    try ensureToolDirs(alloc, io, tool_dir);
+    const p = try paths(arena, store);
+    const tool_dir = try Io.Dir.path.join(arena, &.{ p.tools, tool_id });
+    try ensureToolDirs(arena, io, tool_dir);
 
     // Manifests come last. A manifest without its output is a permanent stale
     // hit, so any output failure stops this promotion before the h/ pass.
     const outputs_complete = try promoteDirEntries(
-        alloc,
+        arena,
         io,
-        try Io.Dir.path.join(alloc, &.{ upper_dir, "o" }),
+        try Io.Dir.path.join(arena, &.{ upper_dir, "o" }),
         p.shared_o,
         options,
     );
     const builtins_complete = try promoteDirEntries(
-        alloc,
+        arena,
         io,
-        try Io.Dir.path.join(alloc, &.{ upper_dir, "b" }),
-        try Io.Dir.path.join(alloc, &.{ tool_dir, "b" }),
+        try Io.Dir.path.join(arena, &.{ upper_dir, "b" }),
+        try Io.Dir.path.join(arena, &.{ tool_dir, "b" }),
         options,
     );
     if (!outputs_complete or !builtins_complete) return error.IncompleteOutputPromotion;
 
     try promoteManifests(
-        alloc,
+        arena,
         io,
-        try Io.Dir.path.join(alloc, &.{ upper_dir, "h" }),
-        try Io.Dir.path.join(alloc, &.{ tool_dir, "h" }),
+        try Io.Dir.path.join(arena, &.{ upper_dir, "h" }),
+        try Io.Dir.path.join(arena, &.{ tool_dir, "h" }),
     );
     _ = try promoteEntries(
         .promote_new,
-        alloc,
+        arena,
         io,
-        try Io.Dir.path.join(alloc, &.{ upper_dir, "p" }),
+        try Io.Dir.path.join(arena, &.{ upper_dir, "p" }),
         p.shared_p,
         options,
     );
@@ -616,7 +616,7 @@ fn promoteWithOptions(
 }
 
 fn promoteManifests(
-    alloc: Allocator,
+    arena: Allocator,
     io: Io,
     upper_h: []const u8,
     target_h: []const u8,
@@ -633,15 +633,15 @@ fn promoteManifests(
         if (entry.kind != .file) continue;
         if (entry.name.len == 0 or entry.name[0] == '.') continue;
         if (mem.eql(u8, entry.name, "timestamp")) continue;
-        const src = try Io.Dir.path.join(alloc, &.{ upper_h, entry.name });
-        const dest = try Io.Dir.path.join(alloc, &.{ target_h, entry.name });
-        if (filesEqual(alloc, io, src, dest)) continue;
+        const src = try Io.Dir.path.join(arena, &.{ upper_h, entry.name });
+        const dest = try Io.Dir.path.join(arena, &.{ target_h, entry.name });
+        if (filesEqual(arena, io, src, dest)) continue;
         const stat = dir.statFile(io, entry.name, .{}) catch continue;
         var random: [8]u8 = undefined;
         io.random(&random);
         const suffix = fmt.bytesToHex(random, .lower);
-        const tmp_name = try alloc.print(".tmp-{s}-{s}", .{ suffix, entry.name });
-        const tmp = try Io.Dir.path.join(alloc, &.{ target_h, tmp_name });
+        const tmp_name = try arena.print(".tmp-{s}-{s}", .{ suffix, entry.name });
+        const tmp = try Io.Dir.path.join(arena, &.{ target_h, tmp_name });
         copyFile(io, src, tmp, permissionBits(stat.permissions), .{}) catch |err| {
             log.debug("manifest promote copy failed: {t}", .{err});
             continue;
@@ -656,18 +656,18 @@ fn promoteManifests(
 }
 
 fn promoteDirEntries(
-    alloc: Allocator,
+    arena: Allocator,
     io: Io,
     upper_dir: []const u8,
     target_dir: []const u8,
     options: CopyOptions,
 ) !bool {
-    return promoteEntries(.dirs, alloc, io, upper_dir, target_dir, options);
+    return promoteEntries(.dirs, arena, io, upper_dir, target_dir, options);
 }
 
 fn promoteEntries(
     comptime mode: enum { dirs, promote_new },
-    alloc: Allocator,
+    arena: Allocator,
     io: Io,
     upper_dir: []const u8,
     target_dir: []const u8,
@@ -686,14 +686,14 @@ fn promoteEntries(
     while (try it.next(io)) |entry| {
         if (entry.name.len == 0 or entry.name[0] == '.') continue;
         if (mode == .dirs and entry.kind != .directory) continue;
-        const target = try Io.Dir.path.join(alloc, &.{ target_dir, entry.name });
+        const target = try Io.Dir.path.join(arena, &.{ target_dir, entry.name });
         if (tree.exists(io, target)) continue;
-        const src = try Io.Dir.path.join(alloc, &.{ upper_dir, entry.name });
+        const src = try Io.Dir.path.join(arena, &.{ upper_dir, entry.name });
         var random: [8]u8 = undefined;
         io.random(&random);
         const suffix = fmt.bytesToHex(random, .lower);
-        const tmp_name = try alloc.print(".tmp-{s}-{s}", .{ suffix, entry.name });
-        const tmp = try Io.Dir.path.join(alloc, &.{ target_dir, tmp_name });
+        const tmp_name = try arena.print(".tmp-{s}-{s}", .{ suffix, entry.name });
+        const tmp = try Io.Dir.path.join(arena, &.{ target_dir, tmp_name });
 
         switch (entry.kind) {
             .directory => {
@@ -701,7 +701,7 @@ fn promoteEntries(
                 errdefer cwd.deleteTree(io, tmp) catch |err| {
                     log.debug("global temp dir was not removed: {t}", .{err});
                 };
-                copyTreeReflink(alloc, io, src, tmp, options) catch |err| {
+                copyTreeReflink(arena, io, src, tmp, options) catch |err| {
                     cwd.deleteTree(io, tmp) catch |delete_err| {
                         log.debug("global temp dir was not removed: {t}", .{delete_err});
                     };
@@ -764,18 +764,18 @@ fn promoteFile(
     return true;
 }
 
-fn filesEqual(alloc: Allocator, io: Io, a: []const u8, b: []const u8) bool {
+fn filesEqual(arena: Allocator, io: Io, a: []const u8, b: []const u8) bool {
     const cwd = Io.Dir.cwd();
-    const a_bytes = cwd.readFileAlloc(io, a, alloc, .limited(64 * 1024 * 1024)) catch return false;
-    const b_bytes = cwd.readFileAlloc(io, b, alloc, .limited(64 * 1024 * 1024)) catch return false;
+    const a_bytes = cwd.readFileAlloc(io, a, arena, .limited(64 * 1024 * 1024)) catch return false;
+    const b_bytes = cwd.readFileAlloc(io, b, arena, .limited(64 * 1024 * 1024)) catch return false;
     return mem.eql(u8, a_bytes, b_bytes);
 }
 
 /// Remove a run directory, including the mode-000 `work/work` directory that
 /// overlayfs leaves behind. Best effort: a failure is logged.
-pub fn cleanupRun(alloc: Allocator, io: Io, run_dir: []const u8) void {
-    const work = Io.Dir.path.join(alloc, &.{ run_dir, "work" }) catch return;
-    const nested = Io.Dir.path.join(alloc, &.{ work, "work" }) catch work;
+pub fn cleanupRun(arena: Allocator, io: Io, run_dir: []const u8) void {
+    const work = Io.Dir.path.join(arena, &.{ run_dir, "work" }) catch return;
+    const nested = Io.Dir.path.join(arena, &.{ work, "work" }) catch work;
     chmodPath(io, work);
     chmodPath(io, nested);
     Io.Dir.cwd().deleteTree(io, run_dir) catch |err| {
@@ -803,12 +803,12 @@ pub const StaleRunOptions = struct {
 /// changes no files, permissions, or directories.
 pub fn cleanStaleRunsWithOptions(
     store: *Store,
-    alloc: Allocator,
+    arena: Allocator,
     io: Io,
     now_ns: i64,
     opts: StaleRunOptions,
 ) !StaleRunStats {
-    const p = try paths(alloc, store);
+    const p = try paths(arena, store);
     var dir = Io.Dir.cwd().openDir(io, p.runs, .{ .iterate = true }) catch |err| switch (err) {
         error.FileNotFound => return .{ .count = 0, .bytes = 0 },
         else => return err,
@@ -824,16 +824,16 @@ pub fn cleanStaleRunsWithOptions(
         const mtime_ns: i64 = @intCast(stat.mtime.nanoseconds);
         if (now_ns < mtime_ns) continue;
         if (now_ns - mtime_ns < stale_run_ns) continue;
-        const run_dir = try Io.Dir.path.join(alloc, &.{ p.runs, entry.name });
-        const lease_path = try Io.Dir.path.join(alloc, &.{ run_dir, run_lease_name });
-        const maybe_lease = tryAcquireRunLease(alloc, io, run_dir) catch |err| switch (err) {
+        const run_dir = try Io.Dir.path.join(arena, &.{ p.runs, entry.name });
+        const lease_path = try Io.Dir.path.join(arena, &.{ run_dir, run_lease_name });
+        const maybe_lease = tryAcquireRunLease(arena, io, run_dir) catch |err| switch (err) {
             error.FileNotFound => null,
             else => continue,
         };
         if (maybe_lease == null and tree.exists(io, lease_path)) continue;
         if (!tree.exists(io, run_dir)) continue;
-        const bytes = runBytes(alloc, io, run_dir) catch 0;
-        if (!opts.dry_run) cleanupRun(alloc, io, run_dir);
+        const bytes = runBytes(arena, io, run_dir) catch 0;
+        if (!opts.dry_run) cleanupRun(arena, io, run_dir);
         if (opts.dry_run or !tree.exists(io, run_dir)) {
             stats.count += 1;
             stats.bytes +|= bytes;
@@ -846,13 +846,13 @@ pub fn cleanStaleRunsWithOptions(
     return stats;
 }
 
-fn runBytes(alloc: Allocator, io: Io, run_dir: []const u8) !u64 {
+fn runBytes(arena: Allocator, io: Io, run_dir: []const u8) !u64 {
     var dir = Io.Dir.cwd().openDir(io, run_dir, .{ .iterate = true }) catch |err| switch (err) {
         error.FileNotFound, error.NotDir => return 0,
         else => return err,
     };
     defer dir.close(io);
-    var walker = try dir.walkSelectively(alloc);
+    var walker = try dir.walkSelectively(arena);
     defer walker.deinit();
     var total: u64 = 0;
     while (true) {
@@ -871,25 +871,25 @@ fn runBytes(alloc: Allocator, io: Io, run_dir: []const u8) !u64 {
     return total;
 }
 
-fn pathExists(alloc: Allocator, io: Io, base: []const u8, rel: []const u8) !bool {
-    const path = try Io.Dir.path.join(alloc, &.{ base, rel });
+fn pathExists(arena: Allocator, io: Io, base: []const u8, rel: []const u8) !bool {
+    const path = try Io.Dir.path.join(arena, &.{ base, rel });
     return tree.exists(io, path);
 }
 
-fn readRel(alloc: Allocator, io: Io, base: []const u8, rel: []const u8) ![]u8 {
-    const path = try Io.Dir.path.join(alloc, &.{ base, rel });
-    return Io.Dir.cwd().readFileAlloc(io, path, alloc, .limited(4096));
+fn readRel(arena: Allocator, io: Io, base: []const u8, rel: []const u8) ![]u8 {
+    const path = try Io.Dir.path.join(arena, &.{ base, rel });
+    return Io.Dir.cwd().readFileAlloc(io, path, arena, .limited(4096));
 }
 
-fn writeRel(alloc: Allocator, io: Io, base: []const u8, rel: []const u8, data: []const u8) !void {
-    const path = try Io.Dir.path.join(alloc, &.{ base, rel });
+fn writeRel(arena: Allocator, io: Io, base: []const u8, rel: []const u8, data: []const u8) !void {
+    const path = try Io.Dir.path.join(arena, &.{ base, rel });
     const parent = Io.Dir.path.dirname(path) orelse base;
     try Io.Dir.cwd().createDirPath(io, parent);
     try Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = data });
 }
 
-fn writeRunLease(alloc: Allocator, io: Io, run_dir: []const u8) !void {
-    try writeRel(alloc, io, run_dir, run_lease_name, "");
+fn writeRunLease(arena: Allocator, io: Io, run_dir: []const u8) !void {
+    try writeRel(arena, io, run_dir, run_lease_name, "");
 }
 
 fn testRejectClone(_: Io, _: Io.File, _: Io.File) CloneError!CloneResult {
@@ -916,30 +916,30 @@ fn hasTempEntry(io: Io, dir_path: []const u8) !bool {
 test "layout creates cold directories and recreates them" {
     var arena_state: ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
-    const alloc = arena_state.allocator();
+    const arena = arena_state.allocator();
     const io = testing.io;
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
-    const root = try tmp.dir.realPathFileAlloc(io, ".", alloc);
-    var store: Store = .init(alloc, io, root);
-    const tool_id = try Store.keyFor(alloc, "/zig/bin/zig");
-    const p = try paths(alloc, &store);
+    const root = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    var store: Store = .init(arena, io, root);
+    const tool_id = try Store.keyFor(arena, "/zig/bin/zig");
+    const p = try paths(arena, &store);
 
-    try ensureLayout(alloc, io, &store, tool_id);
-    const tool_dir = try Io.Dir.path.join(alloc, &.{ p.tools, tool_id });
+    try ensureLayout(arena, io, &store, tool_id);
+    const tool_dir = try Io.Dir.path.join(arena, &.{ p.tools, tool_id });
     try testing.expect(tree.exists(io, p.shared_o));
     try testing.expect(tree.exists(io, p.shared_p));
     for ([_][]const u8{ "h", "z", "b" }) |name| {
-        try testing.expect(tree.exists(io, try Io.Dir.path.join(alloc, &.{ tool_dir, name })));
+        try testing.expect(tree.exists(io, try Io.Dir.path.join(arena, &.{ tool_dir, name })));
     }
-    try testing.expectEqual(@as(u64, 0), try tree.size(alloc, io, p.shared_o));
-    try testing.expectEqual(@as(u64, 0), try tree.size(alloc, io, tool_dir));
+    try testing.expectEqual(@as(u64, 0), try tree.size(arena, io, p.shared_o));
+    try testing.expectEqual(@as(u64, 0), try tree.size(arena, io, tool_dir));
 
     try Io.Dir.cwd().deleteTree(io, p.shared_o);
-    try Io.Dir.cwd().deleteTree(io, try Io.Dir.path.join(alloc, &.{ tool_dir, "h" }));
-    try ensureLayout(alloc, io, &store, tool_id);
+    try Io.Dir.cwd().deleteTree(io, try Io.Dir.path.join(arena, &.{ tool_dir, "h" }));
+    try ensureLayout(arena, io, &store, tool_id);
     try testing.expect(tree.exists(io, p.shared_o));
-    try testing.expect(tree.exists(io, try Io.Dir.path.join(alloc, &.{ tool_dir, "h" })));
+    try testing.expect(tree.exists(io, try Io.Dir.path.join(arena, &.{ tool_dir, "h" })));
 }
 
 test "clone errno separates unsupported from real IO failures" {
@@ -956,21 +956,21 @@ test "clone errno separates unsupported from real IO failures" {
 test "copy fallback copies bytes and permissions" {
     var arena_state: ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
-    const alloc = arena_state.allocator();
+    const arena = arena_state.allocator();
     const io = testing.io;
 
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
-    const root = try tmp.dir.realPathFileAlloc(io, ".", alloc);
-    const src = try Io.Dir.path.join(alloc, &.{ root, "src" });
-    const dst = try Io.Dir.path.join(alloc, &.{ root, "dst" });
+    const root = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    const src = try Io.Dir.path.join(arena, &.{ root, "src" });
+    const dst = try Io.Dir.path.join(arena, &.{ root, "dst" });
     try Io.Dir.cwd().writeFile(io, .{
         .sub_path = src,
         .data = "fallback-bytes",
         .flags = .{ .permissions = .fromMode(0o751) },
     });
     try copyFile(io, src, dst, .fromMode(0o751), .{ .clone = testRejectClone });
-    const data = try Io.Dir.cwd().readFileAlloc(io, dst, alloc, .limited(1024));
+    const data = try Io.Dir.cwd().readFileAlloc(io, dst, arena, .limited(1024));
     try testing.expectEqualStrings("fallback-bytes", data);
     const stat = try Io.Dir.cwd().statFile(io, dst, .{});
     try testing.expectEqual(@as(u32, 0o751), @as(u32, permissionBits(stat.permissions).toMode()));
@@ -979,181 +979,181 @@ test "copy fallback copies bytes and permissions" {
 test "promotion copies new entries, replaces manifests, skips existing and z" {
     var arena_state: ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
-    const alloc = arena_state.allocator();
+    const arena = arena_state.allocator();
     const io = testing.io;
 
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
-    const root = try tmp.dir.realPathFileAlloc(io, ".", alloc);
-    const store_root = try Io.Dir.path.join(alloc, &.{ root, "shed" });
-    var store: Store = .init(alloc, io, store_root);
+    const root = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    const store_root = try Io.Dir.path.join(arena, &.{ root, "shed" });
+    var store: Store = .init(arena, io, store_root);
     try store.ensure();
 
-    const tool_id = try Store.keyFor(alloc, "/zig/bin/zig");
-    try ensureLayout(alloc, io, &store, tool_id);
-    const p = try paths(alloc, &store);
-    const tool_dir = try Io.Dir.path.join(alloc, &.{ p.tools, tool_id });
-    try writeRel(alloc, io, p.shared_o, "digest123/file", "output-bytes");
-    try writeRel(alloc, io, tool_dir, "z/zirfile", "zir-bytes");
-    const tool_h = try Io.Dir.path.join(alloc, &.{ tool_dir, "h" });
+    const tool_id = try Store.keyFor(arena, "/zig/bin/zig");
+    try ensureLayout(arena, io, &store, tool_id);
+    const p = try paths(arena, &store);
+    const tool_dir = try Io.Dir.path.join(arena, &.{ p.tools, tool_id });
+    try writeRel(arena, io, p.shared_o, "digest123/file", "output-bytes");
+    try writeRel(arena, io, tool_dir, "z/zirfile", "zir-bytes");
+    const tool_h = try Io.Dir.path.join(arena, &.{ tool_dir, "h" });
     try Io.Dir.cwd().writeFile(io, .{
-        .sub_path = try Io.Dir.path.join(alloc, &.{ tool_h, "changed" }),
+        .sub_path = try Io.Dir.path.join(arena, &.{ tool_h, "changed" }),
         .data = "old-manifest",
     });
     try Io.Dir.cwd().writeFile(io, .{
-        .sub_path = try Io.Dir.path.join(alloc, &.{ tool_h, "same" }),
+        .sub_path = try Io.Dir.path.join(arena, &.{ tool_h, "same" }),
         .data = "same-manifest",
     });
     try Io.Dir.cwd().writeFile(io, .{
-        .sub_path = try Io.Dir.path.join(alloc, &.{ p.shared_p, "existing.tar.gz" }),
+        .sub_path = try Io.Dir.path.join(arena, &.{ p.shared_p, "existing.tar.gz" }),
         .data = "old-pkg",
     });
 
-    const upper = try Io.Dir.path.join(alloc, &.{ root, "upper" });
-    const h = try Io.Dir.path.join(alloc, &.{ upper, "h" });
-    const o = try Io.Dir.path.join(alloc, &.{ upper, "o" });
-    const b = try Io.Dir.path.join(alloc, &.{ upper, "b" });
-    const pkg = try Io.Dir.path.join(alloc, &.{ upper, "p" });
-    const z = try Io.Dir.path.join(alloc, &.{ upper, "z" });
-    try writeRel(alloc, io, h, "new", "new-manifest");
-    try writeRel(alloc, io, h, "changed", "newer-manifest");
-    try writeRel(alloc, io, h, "same", "same-manifest");
-    try writeRel(alloc, io, h, "timestamp", "clock");
-    try writeRel(alloc, io, o, "newdigest/file", "new-output");
-    try writeRel(alloc, io, o, "digest123/file", "upper-output");
-    try writeRel(alloc, io, b, "newbuiltin/builtin.zig", "new-builtin");
-    try writeRel(alloc, io, pkg, "new.tar.gz", "new-pkg");
-    try writeRel(alloc, io, pkg, "existing.tar.gz", "upper-pkg");
-    try writeRel(alloc, io, z, "zirfile", "upper-zir");
+    const upper = try Io.Dir.path.join(arena, &.{ root, "upper" });
+    const h = try Io.Dir.path.join(arena, &.{ upper, "h" });
+    const o = try Io.Dir.path.join(arena, &.{ upper, "o" });
+    const b = try Io.Dir.path.join(arena, &.{ upper, "b" });
+    const pkg = try Io.Dir.path.join(arena, &.{ upper, "p" });
+    const z = try Io.Dir.path.join(arena, &.{ upper, "z" });
+    try writeRel(arena, io, h, "new", "new-manifest");
+    try writeRel(arena, io, h, "changed", "newer-manifest");
+    try writeRel(arena, io, h, "same", "same-manifest");
+    try writeRel(arena, io, h, "timestamp", "clock");
+    try writeRel(arena, io, o, "newdigest/file", "new-output");
+    try writeRel(arena, io, o, "digest123/file", "upper-output");
+    try writeRel(arena, io, b, "newbuiltin/builtin.zig", "new-builtin");
+    try writeRel(arena, io, pkg, "new.tar.gz", "new-pkg");
+    try writeRel(arena, io, pkg, "existing.tar.gz", "upper-pkg");
+    try writeRel(arena, io, z, "zirfile", "upper-zir");
 
-    try promote(alloc, io, &store, tool_id, upper, 0);
+    try promote(arena, io, &store, tool_id, upper, 0);
 
-    try testing.expect(try pathExists(alloc, io, tool_h, "new"));
-    try testing.expectEqualStrings("newer-manifest", try readRel(alloc, io, tool_h, "changed"));
-    try testing.expectEqualStrings("same-manifest", try readRel(alloc, io, tool_h, "same"));
-    try testing.expect(!try pathExists(alloc, io, tool_h, "timestamp"));
+    try testing.expect(try pathExists(arena, io, tool_h, "new"));
+    try testing.expectEqualStrings("newer-manifest", try readRel(arena, io, tool_h, "changed"));
+    try testing.expectEqualStrings("same-manifest", try readRel(arena, io, tool_h, "same"));
+    try testing.expect(!try pathExists(arena, io, tool_h, "timestamp"));
     try testing.expectEqualStrings(
         "new-output",
-        try readRel(alloc, io, p.shared_o, "newdigest/file"),
+        try readRel(arena, io, p.shared_o, "newdigest/file"),
     );
     try testing.expectEqualStrings(
         "output-bytes",
-        try readRel(alloc, io, p.shared_o, "digest123/file"),
+        try readRel(arena, io, p.shared_o, "digest123/file"),
     );
     try testing.expectEqualStrings("new-builtin", try readRel(
-        alloc,
+        arena,
         io,
-        try Io.Dir.path.join(alloc, &.{ tool_dir, "b" }),
+        try Io.Dir.path.join(arena, &.{ tool_dir, "b" }),
         "newbuiltin/builtin.zig",
     ));
-    try testing.expectEqualStrings("new-pkg", try readRel(alloc, io, p.shared_p, "new.tar.gz"));
+    try testing.expectEqualStrings("new-pkg", try readRel(arena, io, p.shared_p, "new.tar.gz"));
     try testing.expectEqualStrings(
         "old-pkg",
-        try readRel(alloc, io, p.shared_p, "existing.tar.gz"),
+        try readRel(arena, io, p.shared_p, "existing.tar.gz"),
     );
-    try testing.expectEqualStrings("zir-bytes", try readRel(alloc, io, tool_dir, "z/zirfile"));
+    try testing.expectEqualStrings("zir-bytes", try readRel(arena, io, tool_dir, "z/zirfile"));
 }
 
 test "a failed exit promotes nothing" {
     var arena_state: ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
-    const alloc = arena_state.allocator();
+    const arena = arena_state.allocator();
     const io = testing.io;
 
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
-    const root = try tmp.dir.realPathFileAlloc(io, ".", alloc);
-    const store_root = try Io.Dir.path.join(alloc, &.{ root, "shed" });
-    var store: Store = .init(alloc, io, store_root);
+    const root = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    const store_root = try Io.Dir.path.join(arena, &.{ root, "shed" });
+    var store: Store = .init(arena, io, store_root);
     try store.ensure();
-    const tool_id = try Store.keyFor(alloc, "/zig/bin/zig");
-    try ensureLayout(alloc, io, &store, tool_id);
-    const p = try paths(alloc, &store);
+    const tool_id = try Store.keyFor(arena, "/zig/bin/zig");
+    try ensureLayout(arena, io, &store, tool_id);
+    const p = try paths(arena, &store);
 
-    const upper = try Io.Dir.path.join(alloc, &.{ root, "upper" });
-    const pkg = try Io.Dir.path.join(alloc, &.{ upper, "p" });
-    const h = try Io.Dir.path.join(alloc, &.{ upper, "h" });
-    const o = try Io.Dir.path.join(alloc, &.{ upper, "o", "partial" });
+    const upper = try Io.Dir.path.join(arena, &.{ root, "upper" });
+    const pkg = try Io.Dir.path.join(arena, &.{ upper, "p" });
+    const h = try Io.Dir.path.join(arena, &.{ upper, "h" });
+    const o = try Io.Dir.path.join(arena, &.{ upper, "o", "partial" });
     try Io.Dir.cwd().createDirPath(io, pkg);
     try Io.Dir.cwd().createDirPath(io, h);
     try Io.Dir.cwd().createDirPath(io, o);
     try Io.Dir.cwd().writeFile(io, .{
-        .sub_path = try Io.Dir.path.join(alloc, &.{ pkg, "failed-exit.tar.gz" }),
+        .sub_path = try Io.Dir.path.join(arena, &.{ pkg, "failed-exit.tar.gz" }),
         .data = "bad",
     });
     try Io.Dir.cwd().writeFile(io, .{
-        .sub_path = try Io.Dir.path.join(alloc, &.{ h, "partial-manifest" }),
+        .sub_path = try Io.Dir.path.join(arena, &.{ h, "partial-manifest" }),
         .data = "partial",
     });
     try Io.Dir.cwd().writeFile(io, .{
-        .sub_path = try Io.Dir.path.join(alloc, &.{ o, "file" }),
+        .sub_path = try Io.Dir.path.join(arena, &.{ o, "file" }),
         .data = "partial",
     });
-    try promote(alloc, io, &store, tool_id, upper, 1);
-    try testing.expect(!try pathExists(alloc, io, p.shared_p, "failed-exit.tar.gz"));
-    const tool_dir = try Io.Dir.path.join(alloc, &.{ p.tools, tool_id });
-    try testing.expect(!try pathExists(alloc, io, tool_dir, "h/partial-manifest"));
-    try testing.expect(!try pathExists(alloc, io, p.shared_o, "partial"));
+    try promote(arena, io, &store, tool_id, upper, 1);
+    try testing.expect(!try pathExists(arena, io, p.shared_p, "failed-exit.tar.gz"));
+    const tool_dir = try Io.Dir.path.join(arena, &.{ p.tools, tool_id });
+    try testing.expect(!try pathExists(arena, io, tool_dir, "h/partial-manifest"));
+    try testing.expect(!try pathExists(arena, io, p.shared_o, "partial"));
 }
 
 test "an output failure promotes no manifests" {
     var arena_state: ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
-    const alloc = arena_state.allocator();
+    const arena = arena_state.allocator();
     const io = testing.io;
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
-    const root = try tmp.dir.realPathFileAlloc(io, ".", alloc);
-    var store: Store = .init(alloc, io, root);
-    const tool_id = try Store.keyFor(alloc, "/zig/bin/zig");
-    const p = try paths(alloc, &store);
-    const upper = try Io.Dir.path.join(alloc, &.{ root, "upper" });
-    try writeRel(alloc, io, upper, "h/new-manifest", "manifest");
-    try writeRel(alloc, io, upper, "o/partial/file", "partial-output");
+    const root = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    var store: Store = .init(arena, io, root);
+    const tool_id = try Store.keyFor(arena, "/zig/bin/zig");
+    const p = try paths(arena, &store);
+    const upper = try Io.Dir.path.join(arena, &.{ root, "upper" });
+    try writeRel(arena, io, upper, "h/new-manifest", "manifest");
+    try writeRel(arena, io, upper, "o/partial/file", "partial-output");
     const policy: CopyOptions = .{ .clone = testInputOutputClone };
     try testing.expectError(
         error.IncompleteOutputPromotion,
-        promoteWithOptions(alloc, io, &store, tool_id, upper, 0, policy),
+        promoteWithOptions(arena, io, &store, tool_id, upper, 0, policy),
     );
 
-    const tool_dir = try Io.Dir.path.join(alloc, &.{ p.tools, tool_id });
-    try testing.expect(!try pathExists(alloc, io, tool_dir, "h/new-manifest"));
-    try testing.expect(!try pathExists(alloc, io, p.shared_o, "partial"));
+    const tool_dir = try Io.Dir.path.join(arena, &.{ p.tools, tool_id });
+    try testing.expect(!try pathExists(arena, io, tool_dir, "h/new-manifest"));
+    try testing.expect(!try pathExists(arena, io, p.shared_o, "partial"));
     try testing.expect(!try hasTempEntry(io, p.shared_o));
 }
 
 test "concurrent promotion of one digest keeps one complete copy" {
     var arena_state: ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
-    const alloc = arena_state.allocator();
+    const arena = arena_state.allocator();
     const io = testing.io;
 
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
-    const root = try tmp.dir.realPathFileAlloc(io, ".", alloc);
-    const store_root = try Io.Dir.path.join(alloc, &.{ root, "shed" });
-    var store: Store = .init(alloc, io, store_root);
+    const root = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    const store_root = try Io.Dir.path.join(arena, &.{ root, "shed" });
+    var store: Store = .init(arena, io, store_root);
     try store.ensure();
-    const tool_id = try Store.keyFor(alloc, "/zig/bin/zig");
-    try ensureLayout(alloc, io, &store, tool_id);
-    const p = try paths(alloc, &store);
+    const tool_id = try Store.keyFor(arena, "/zig/bin/zig");
+    try ensureLayout(arena, io, &store, tool_id);
+    const p = try paths(arena, &store);
 
-    const upper_a = try Io.Dir.path.join(alloc, &.{ root, "upper-a" });
-    const upper_b = try Io.Dir.path.join(alloc, &.{ root, "upper-b" });
+    const upper_a = try Io.Dir.path.join(arena, &.{ root, "upper-a" });
+    const upper_b = try Io.Dir.path.join(arena, &.{ root, "upper-b" });
     for ([_][]const u8{ upper_a, upper_b }, [_][]const u8{ "first", "second" }) |upper, payload| {
-        const dir = try Io.Dir.path.join(alloc, &.{ upper, "o", "racedigest" });
+        const dir = try Io.Dir.path.join(arena, &.{ upper, "o", "racedigest" });
         try Io.Dir.cwd().createDirPath(io, dir);
         try Io.Dir.cwd().writeFile(io, .{
-            .sub_path = try Io.Dir.path.join(alloc, &.{ dir, "file" }),
+            .sub_path = try Io.Dir.path.join(arena, &.{ dir, "file" }),
             .data = payload,
         });
     }
-    try promote(alloc, io, &store, tool_id, upper_a, 0);
-    try promote(alloc, io, &store, tool_id, upper_b, 0);
+    try promote(arena, io, &store, tool_id, upper_a, 0);
+    try promote(arena, io, &store, tool_id, upper_b, 0);
     const data = try Io.Dir.cwd().readFileAlloc(
         io,
-        try Io.Dir.path.join(alloc, &.{ p.shared_o, "racedigest", "file" }),
-        alloc,
+        try Io.Dir.path.join(arena, &.{ p.shared_o, "racedigest", "file" }),
+        arena,
         .limited(1024),
     );
     try testing.expectEqualStrings("first", data);
@@ -1168,32 +1168,32 @@ test "concurrent promotion of one digest keeps one complete copy" {
 test "stale runs are removed and mode-000 work dirs are cleaned" {
     var arena_state: ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
-    const alloc = arena_state.allocator();
+    const arena = arena_state.allocator();
     const io = testing.io;
 
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
-    const root = try tmp.dir.realPathFileAlloc(io, ".", alloc);
-    const store_root = try Io.Dir.path.join(alloc, &.{ root, "shed" });
-    var store: Store = .init(alloc, io, store_root);
+    const root = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    const store_root = try Io.Dir.path.join(arena, &.{ root, "shed" });
+    var store: Store = .init(arena, io, store_root);
     try store.ensure();
-    const p = try paths(alloc, &store);
+    const p = try paths(arena, &store);
     try Io.Dir.cwd().createDirPath(io, p.runs);
 
-    const old_run = try Io.Dir.path.join(alloc, &.{ p.runs, "oldrun" });
-    const old_work = try Io.Dir.path.join(alloc, &.{ old_run, "work" });
-    const old_nested = try Io.Dir.path.join(alloc, &.{ old_work, "work" });
+    const old_run = try Io.Dir.path.join(arena, &.{ p.runs, "oldrun" });
+    const old_work = try Io.Dir.path.join(arena, &.{ old_run, "work" });
+    const old_nested = try Io.Dir.path.join(arena, &.{ old_work, "work" });
     try Io.Dir.cwd().createDirPath(io, old_nested);
     try Io.Dir.cwd().setFilePermissions(io, old_nested, .fromMode(0o000), .{});
-    try writeRunLease(alloc, io, old_run);
-    try writeRel(alloc, io, old_run, "upper/output", "stale");
-    const young_run = try Io.Dir.path.join(alloc, &.{ p.runs, "youngrun" });
-    const young_work = try Io.Dir.path.join(alloc, &.{ young_run, "work" });
-    const young_nested = try Io.Dir.path.join(alloc, &.{ young_work, "work" });
+    try writeRunLease(arena, io, old_run);
+    try writeRel(arena, io, old_run, "upper/output", "stale");
+    const young_run = try Io.Dir.path.join(arena, &.{ p.runs, "youngrun" });
+    const young_work = try Io.Dir.path.join(arena, &.{ young_run, "work" });
+    const young_nested = try Io.Dir.path.join(arena, &.{ young_work, "work" });
     try Io.Dir.cwd().createDirPath(io, young_nested);
     try Io.Dir.cwd().setFilePermissions(io, young_nested, .fromMode(0o000), .{});
-    try writeRunLease(alloc, io, young_run);
-    const legacy_run = try Io.Dir.path.join(alloc, &.{ p.runs, "legacyrun" });
+    try writeRunLease(arena, io, young_run);
+    const legacy_run = try Io.Dir.path.join(arena, &.{ p.runs, "legacyrun" });
     try Io.Dir.cwd().createDirPath(io, legacy_run);
 
     const old_time: i64 = 1_000_000_000_000_000_000;
@@ -1210,14 +1210,14 @@ test "stale runs are removed and mode-000 work dirs are cleaned" {
         .access_timestamp = .{ .new = .{ .nanoseconds = old_time } },
         .modify_timestamp = .{ .new = .{ .nanoseconds = old_time } },
     });
-    const dry = try cleanStaleRunsWithOptions(&store, alloc, io, now, .{ .dry_run = true });
+    const dry = try cleanStaleRunsWithOptions(&store, arena, io, now, .{ .dry_run = true });
     try testing.expectEqual(@as(usize, 2), dry.count);
     try testing.expectEqual(@as(u64, 5), dry.bytes);
     try testing.expect(tree.exists(io, old_run));
     try testing.expect(tree.exists(io, young_run));
     const nested_stat = try Io.Dir.cwd().statFile(io, old_nested, .{});
     try testing.expectEqual(@as(u32, 0), nested_stat.permissions.toMode() & 0o777);
-    const removed = try cleanStaleRunsWithOptions(&store, alloc, io, now, .{});
+    const removed = try cleanStaleRunsWithOptions(&store, arena, io, now, .{});
     try testing.expectEqual(@as(usize, 2), removed.count);
     try testing.expect(!tree.exists(io, old_run));
     try testing.expect(tree.exists(io, young_run));
@@ -1227,42 +1227,42 @@ test "stale runs are removed and mode-000 work dirs are cleaned" {
 test "stale run cleanup handles a clean run directory" {
     var arena_state: ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
-    const alloc = arena_state.allocator();
+    const arena = arena_state.allocator();
     const io = testing.io;
 
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
-    const root = try tmp.dir.realPathFileAlloc(io, ".", alloc);
-    try Io.Dir.cwd().createDirPath(io, try Io.Dir.path.join(alloc, &.{ root, "run", "work" }));
-    cleanupRun(alloc, io, try Io.Dir.path.join(alloc, &.{ root, "run" }));
-    try testing.expect(!tree.exists(io, try Io.Dir.path.join(alloc, &.{ root, "run" })));
+    const root = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    try Io.Dir.cwd().createDirPath(io, try Io.Dir.path.join(arena, &.{ root, "run", "work" }));
+    cleanupRun(arena, io, try Io.Dir.path.join(arena, &.{ root, "run" }));
+    try testing.expect(!tree.exists(io, try Io.Dir.path.join(arena, &.{ root, "run" })));
 }
 
-fn globalLeaseHelper(alloc: Allocator, io: Io) !void {
-    var env = try lease_test.environment(alloc);
+fn globalLeaseHelper(arena: Allocator, io: Io) !void {
+    var env = try lease_test.environment(arena);
     const root = env.get(lease_test.store_root_name) orelse return error.TestUnexpectedResult;
     const tool_id = env.get(lease_test.tool_id_name) orelse return error.TestUnexpectedResult;
-    var store: Store = .init(alloc, io, root);
-    var active = try prepareRun(alloc, io, &store, tool_id);
+    var store: Store = .init(arena, io, root);
+    var active = try prepareRun(arena, io, &store, tool_id);
     defer active.finish(1);
     try lease_test.writeLine(io, Io.Dir.path.basename(active.run_dir));
     try lease_test.waitForParent(io);
 }
 
 fn spawnGlobalHelper(
-    alloc: Allocator,
+    arena: Allocator,
     io: Io,
     test_name: []const u8,
     root: []const u8,
     tool_id: []const u8,
 ) !Child {
-    var env = try lease_test.environment(alloc);
+    var env = try lease_test.environment(arena);
     _ = env.orderedRemove("TESTINGX_FILTER");
     _ = env.orderedRemove("TESTINGX_SKIP");
     try env.put(lease_test.helper_mode_name, "global-run");
     try env.put(lease_test.store_root_name, root);
     try env.put(lease_test.tool_id_name, tool_id);
-    return lease_test.spawn(alloc, io, test_name, &env);
+    return lease_test.spawn(arena, io, test_name, &env);
 }
 
 fn setRunTimestamp(io: Io, run_dir: []const u8, timestamp_ns: i64) !void {
@@ -1273,16 +1273,16 @@ fn setRunTimestamp(io: Io, run_dir: []const u8, timestamp_ns: i64) !void {
 }
 
 fn makeAbandonedRun(
-    alloc: Allocator,
+    arena: Allocator,
     io: Io,
     p: Paths,
     old_time: i64,
 ) ![]const u8 {
-    const run_dir = try Io.Dir.path.join(alloc, &.{ p.runs, "abandoned" });
-    const nested = try Io.Dir.path.join(alloc, &.{ run_dir, "work", "work" });
+    const run_dir = try Io.Dir.path.join(arena, &.{ p.runs, "abandoned" });
+    const nested = try Io.Dir.path.join(arena, &.{ run_dir, "work", "work" });
     try Io.Dir.cwd().createDirPath(io, nested);
     try Io.Dir.cwd().setFilePermissions(io, nested, .fromMode(0o000), .{});
-    try writeRunLease(alloc, io, run_dir);
+    try writeRunLease(arena, io, run_dir);
     try setRunTimestamp(io, run_dir, old_time);
     return run_dir;
 }
@@ -1290,11 +1290,11 @@ fn makeAbandonedRun(
 const GenerationExpectation = enum { busy, free };
 
 fn expectGenerationLease(
-    alloc: Allocator,
+    arena: Allocator,
     store: *Store,
     expected: GenerationExpectation,
 ) !void {
-    const maybe_lease = try tryAcquireGenerationLease(alloc, store);
+    const maybe_lease = try tryAcquireGenerationLease(arena, store);
     switch (expected) {
         .busy => try testing.expect(maybe_lease == null),
         .free => {
@@ -1309,50 +1309,50 @@ test "global run leases skip a live old run and release cleanly" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     var arena_state: ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
-    const alloc = arena_state.allocator();
+    const arena = arena_state.allocator();
     const io = testing.io;
-    if (try lease_test.isHelper(alloc, "global-run")) {
-        try globalLeaseHelper(alloc, io);
+    if (try lease_test.isHelper(arena, "global-run")) {
+        try globalLeaseHelper(arena, io);
         return;
     }
 
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
-    const root = try tmp.dir.realPathFileAlloc(io, ".", alloc);
-    const store_root = try Io.Dir.path.join(alloc, &.{ root, "shed" });
-    var store: Store = .init(alloc, io, store_root);
+    const root = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    const store_root = try Io.Dir.path.join(arena, &.{ root, "shed" });
+    var store: Store = .init(arena, io, store_root);
     try store.ensure();
-    const p = try paths(alloc, &store);
-    const tool_id = try Store.keyFor(alloc, "/zig/bin/zig");
+    const p = try paths(arena, &store);
+    const tool_id = try Store.keyFor(arena, "/zig/bin/zig");
     const old_time: i64 = 1_000_000_000_000_000_000;
     const now = old_time + stale_run_ns + 1;
-    const abandoned = try makeAbandonedRun(alloc, io, p, old_time);
-    const legacy = try Io.Dir.path.join(alloc, &.{ p.runs, "legacy" });
+    const abandoned = try makeAbandonedRun(arena, io, p, old_time);
+    const legacy = try Io.Dir.path.join(arena, &.{ p.runs, "legacy" });
     try Io.Dir.cwd().createDirPath(io, legacy);
     try setRunTimestamp(io, legacy, old_time);
 
-    var child = try spawnGlobalHelper(alloc, io, test_name, store_root, tool_id);
+    var child = try spawnGlobalHelper(arena, io, test_name, store_root, tool_id);
     defer child.kill(io);
-    const run_name = try lease_test.readLine(alloc, io, &child);
-    const active = try Io.Dir.path.join(alloc, &.{ p.runs, run_name });
-    try testing.expect(tree.exists(io, try Io.Dir.path.join(alloc, &.{ active, run_lease_name })));
-    try testing.expect(tree.exists(io, try Io.Dir.path.join(alloc, &.{ active, "upper" })));
-    try testing.expect(tree.exists(io, try Io.Dir.path.join(alloc, &.{ active, "work" })));
+    const run_name = try lease_test.readLine(arena, io, &child);
+    const active = try Io.Dir.path.join(arena, &.{ p.runs, run_name });
+    try testing.expect(tree.exists(io, try Io.Dir.path.join(arena, &.{ active, run_lease_name })));
+    try testing.expect(tree.exists(io, try Io.Dir.path.join(arena, &.{ active, "upper" })));
+    try testing.expect(tree.exists(io, try Io.Dir.path.join(arena, &.{ active, "work" })));
     try testing.expect(!try hasTempEntry(io, p.runs));
     try setRunTimestamp(io, active, old_time);
 
-    const removed = try cleanStaleRunsWithOptions(&store, alloc, io, now, .{});
+    const removed = try cleanStaleRunsWithOptions(&store, arena, io, now, .{});
     try testing.expectEqual(@as(usize, 2), removed.count);
     try testing.expect(!tree.exists(io, abandoned));
     try testing.expect(tree.exists(io, active));
     try testing.expect(!tree.exists(io, legacy));
-    try testing.expect((try tryAcquireRunLease(alloc, io, active)) == null);
-    try expectGenerationLease(alloc, &store, .busy);
+    try testing.expect((try tryAcquireRunLease(arena, io, active)) == null);
+    try expectGenerationLease(arena, &store, .busy);
 
     try lease_test.stop(io, &child);
     try testing.expect(!tree.exists(io, active));
     try testing.expect(!tree.exists(io, legacy));
-    try expectGenerationLease(alloc, &store, .free);
+    try expectGenerationLease(arena, &store, .free);
 }
 
 test "global run leases release on interruption" {
@@ -1360,40 +1360,40 @@ test "global run leases release on interruption" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     var arena_state: ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
-    const alloc = arena_state.allocator();
+    const arena = arena_state.allocator();
     const io = testing.io;
-    if (try lease_test.isHelper(alloc, "global-run")) {
-        try globalLeaseHelper(alloc, io);
+    if (try lease_test.isHelper(arena, "global-run")) {
+        try globalLeaseHelper(arena, io);
         return;
     }
 
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
-    const root = try tmp.dir.realPathFileAlloc(io, ".", alloc);
-    const store_root = try Io.Dir.path.join(alloc, &.{ root, "shed" });
-    var store: Store = .init(alloc, io, store_root);
+    const root = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    const store_root = try Io.Dir.path.join(arena, &.{ root, "shed" });
+    var store: Store = .init(arena, io, store_root);
     try store.ensure();
-    const p = try paths(alloc, &store);
-    const tool_id = try Store.keyFor(alloc, "/zig/bin/zig");
+    const p = try paths(arena, &store);
+    const tool_id = try Store.keyFor(arena, "/zig/bin/zig");
     const old_time: i64 = 1_000_000_000_000_000_000;
     const now = old_time + stale_run_ns + 1;
-    const legacy = try Io.Dir.path.join(alloc, &.{ p.runs, "legacy" });
+    const legacy = try Io.Dir.path.join(arena, &.{ p.runs, "legacy" });
     try Io.Dir.cwd().createDirPath(io, legacy);
     try setRunTimestamp(io, legacy, old_time);
 
-    var child = try spawnGlobalHelper(alloc, io, test_name, store_root, tool_id);
+    var child = try spawnGlobalHelper(arena, io, test_name, store_root, tool_id);
     defer child.kill(io);
-    const run_name = try lease_test.readLine(alloc, io, &child);
-    const active = try Io.Dir.path.join(alloc, &.{ p.runs, run_name });
+    const run_name = try lease_test.readLine(arena, io, &child);
+    const active = try Io.Dir.path.join(arena, &.{ p.runs, run_name });
     try setRunTimestamp(io, active, old_time);
     lease_test.interrupt(io, &child);
 
     try testing.expect(tree.exists(io, active));
-    var lease = (try tryAcquireRunLease(alloc, io, active)) orelse
+    var lease = (try tryAcquireRunLease(arena, io, active)) orelse
         return error.TestUnexpectedResult;
     lease.release();
-    try expectGenerationLease(alloc, &store, .free);
-    const removed = try cleanStaleRunsWithOptions(&store, alloc, io, now, .{});
+    try expectGenerationLease(arena, &store, .free);
+    const removed = try cleanStaleRunsWithOptions(&store, arena, io, now, .{});
     try testing.expectEqual(@as(usize, 2), removed.count);
     try testing.expect(!tree.exists(io, active));
     try testing.expect(!tree.exists(io, legacy));
@@ -1402,39 +1402,39 @@ test "global run leases release on interruption" {
 test "overlay policy honors explicit global cache and off switch" {
     var arena_state: ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
-    const alloc = arena_state.allocator();
+    const arena = arena_state.allocator();
     const cwd = "/work/project";
 
-    var env: EnvironMap = .init(alloc);
+    var env: EnvironMap = .init(arena);
     try env.put("HOME", "/home/matt");
 
     if (builtin.os.tag != .linux) {
-        try testing.expect(!overlayEnabled(alloc, &env, cwd));
+        try testing.expect(!overlayEnabled(arena, &env, cwd));
         try env.put("ZIG_GLOBAL_CACHE_DIR", "/home/matt/.cache/zig");
-        try testing.expect(!overlayEnabled(alloc, &env, cwd));
+        try testing.expect(!overlayEnabled(arena, &env, cwd));
         _ = env.orderedRemove("ZIG_GLOBAL_CACHE_DIR");
         try env.put("SHED_GLOBAL_CACHE", "off");
-        try testing.expect(!overlayEnabled(alloc, &env, cwd));
+        try testing.expect(!overlayEnabled(arena, &env, cwd));
         try env.put("XDG_CACHE_HOME", "/home/matt/.cache-custom");
         _ = env.orderedRemove("SHED_GLOBAL_CACHE");
-        try testing.expect(!overlayEnabled(alloc, &env, cwd));
+        try testing.expect(!overlayEnabled(arena, &env, cwd));
         return;
     }
 
-    try testing.expect(overlayEnabled(alloc, &env, cwd));
+    try testing.expect(overlayEnabled(arena, &env, cwd));
     try env.put("ZIG_GLOBAL_CACHE_DIR", "/tmp/harness/global");
-    try testing.expect(!overlayEnabled(alloc, &env, cwd));
+    try testing.expect(!overlayEnabled(arena, &env, cwd));
     try env.put("ZIG_GLOBAL_CACHE_DIR", "/home/matt/.cache/zig");
-    try testing.expect(overlayEnabled(alloc, &env, cwd));
+    try testing.expect(overlayEnabled(arena, &env, cwd));
     try env.put("ZIG_GLOBAL_CACHE_DIR", "/home/matt/.cache/zig/0.17.1");
-    try testing.expect(overlayEnabled(alloc, &env, cwd));
+    try testing.expect(overlayEnabled(arena, &env, cwd));
     try env.put("ZIG_GLOBAL_CACHE_DIR", "/home/matt/.cache/zig-variant");
-    try testing.expect(!overlayEnabled(alloc, &env, cwd));
+    try testing.expect(!overlayEnabled(arena, &env, cwd));
 
     _ = env.orderedRemove("ZIG_GLOBAL_CACHE_DIR");
     try env.put("SHED_GLOBAL_CACHE", "off");
-    try testing.expect(!overlayEnabled(alloc, &env, cwd));
+    try testing.expect(!overlayEnabled(arena, &env, cwd));
     _ = env.orderedRemove("SHED_GLOBAL_CACHE");
     try env.put("XDG_CACHE_HOME", "/home/matt/.cache-custom");
-    try testing.expect(overlayEnabled(alloc, &env, cwd));
+    try testing.expect(overlayEnabled(arena, &env, cwd));
 }
