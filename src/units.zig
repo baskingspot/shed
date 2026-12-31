@@ -109,15 +109,15 @@ test "writeSize formats" {
     try writeSize(&w, 512);
     try testing.expectEqualStrings("512 B", w.buffered());
 
-    w = .fixed(&buffer);
+    w.end = 0;
     try writeSize(&w, 1300);
     try testing.expectEqualStrings("1.2 KiB", w.buffered());
 
-    w = .fixed(&buffer);
+    w.end = 0;
     try writeSize(&w, 3 * 1024 * 1024 * 1024);
     try testing.expectEqualStrings("3 GiB", w.buffered());
 
-    w = .fixed(&buffer);
+    w.end = 0;
     try writeSize(&w, 1536 * 1024 * 1024);
     try testing.expectEqualStrings("1.5 GiB", w.buffered());
 }
@@ -131,9 +131,10 @@ test "writeAge formats" {
         .{ now - 5 * 86400 * 1_000_000_000, "5d ago" },
         .{ now + 1, "just now" },
     };
+    var buffer: [32]u8 = undefined;
+    var w: Io.Writer = .fixed(&buffer);
     for (cases) |case| {
-        var buffer: [32]u8 = undefined;
-        var w: Io.Writer = .fixed(&buffer);
+        w.end = 0;
         try writeAge(&w, now, case[0]);
         try testing.expectEqualStrings(case[1], w.buffered());
     }

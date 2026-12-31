@@ -440,16 +440,18 @@ fn maybeSweep(
 }
 
 fn writeGlobalResetNotice(out: *Io.Writer, used: u64, budget: u64) void {
-    var used_buf: [32]u8 = undefined;
-    var used_writer: Io.Writer = .fixed(&used_buf);
-    units.writeSize(&used_writer, used) catch return;
-    var budget_buf: [32]u8 = undefined;
-    var budget_writer: Io.Writer = .fixed(&budget_buf);
-    units.writeSize(&budget_writer, budget) catch return;
-    out.print(
-        "shed: reset global cache ({s} apparent over {s} budget); this build starts cold\n",
-        .{ used_writer.buffered(), budget_writer.buffered() },
-    ) catch |err| log.debug("global reset notice failed: {t}", .{err});
+    var buf: [32]u8 = undefined;
+    var writer: Io.Writer = .fixed(&buf);
+    units.writeSize(&writer, used) catch return;
+    out.print("shed: reset global cache ({s} apparent over ", .{writer.buffered()}) catch |err| {
+        log.debug("global reset notice failed: {t}", .{err});
+        return;
+    };
+    writer.end = 0;
+    units.writeSize(&writer, budget) catch return;
+    out.print("{s} budget); this build starts cold\n", .{writer.buffered()}) catch |err| {
+        log.debug("global reset notice failed: {t}", .{err});
+    };
 }
 
 fn repoId(alloc: Allocator, io: Io, root: []const u8) ?[]const u8 {

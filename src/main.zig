@@ -442,9 +442,12 @@ fn parseGcOptions(
 
 fn writeGcReport(out: *Io.Writer, opts: gc.Options, stats: gc.Stats) !void {
     const verb = if (opts.dry_run) "would remove" else "removed";
+    var size_buf: [32]u8 = undefined;
+    var size_writer: Io.Writer = .fixed(&size_buf);
     for (stats.removals) |removal| {
         try writeCandidate(
             out,
+            &size_writer,
             verb,
             removal.bytes,
             removal.checkout orelse removal.key,
@@ -466,60 +469,54 @@ fn writeGcReport(out: *Io.Writer, opts: gc.Options, stats: gc.Stats) !void {
 
 fn writeStaleRunsResult(out: *Io.Writer, dry_run: bool, stats: gc.Stats) !void {
     if (stats.stale_runs == 0) return;
-    var size_buf: [32]u8 = undefined;
-    const size_text = try formatSize(&size_buf, stats.stale_run_bytes);
-    try out.print("stale runs: {s} {d} run{s}, {s} apparent\n", .{
+    try out.print("stale runs: {s} {d} run{s}, ", .{
         if (dry_run) "would remove" else "removed",
         stats.stale_runs,
         if (stats.stale_runs == 1) "" else "s",
-        size_text,
     });
+    try formatSize(out, stats.stale_run_bytes);
+    try out.writeAll(" apparent\n");
 }
 
 fn writeTrashResult(out: *Io.Writer, dry_run: bool, stats: gc.Stats) !void {
     if (stats.trash_entries == 0) return;
-    var size_buf: [32]u8 = undefined;
-    const size_text = try formatSize(&size_buf, stats.trash_bytes);
-    try out.print("trash: {s} {d} entr{s}, {s} apparent\n", .{
+    try out.print("trash: {s} {d} entr{s}, ", .{
         if (dry_run) "would remove" else "removed",
         stats.trash_entries,
         if (stats.trash_entries == 1) "y" else "ies",
-        size_text,
     });
+    try formatSize(out, stats.trash_bytes);
+    try out.writeAll(" apparent\n");
 }
 
 fn writeWorktreeResult(out: *Io.Writer, opts: gc.Options, stats: gc.Stats) !void {
     const verb = if (opts.dry_run) "would remove" else "removed";
     if (stats.removals.len == 0) {
-        var remain_buf: [32]u8 = undefined;
-        const remain_size = try formatSize(&remain_buf, stats.remaining_bytes);
-        try out.print("worktrees: nothing to collect, {d} cache{s}, {s} apparent", .{
+        try out.print("worktrees: nothing to collect, {d} cache{s}, ", .{
             stats.remaining_count,
             if (stats.remaining_count == 1) "" else "s",
-            remain_size,
         });
+        try formatSize(out, stats.remaining_bytes);
+        try out.writeAll(" apparent");
     } else {
-        var removed_buf: [32]u8 = undefined;
-        const removed_size = try formatSize(&removed_buf, stats.removed_bytes);
-        var remain_buf: [32]u8 = undefined;
-        const remain_size = try formatSize(&remain_buf, stats.remaining_bytes);
-        try out.print(
-            "worktrees: {s} {d} cache{s}, {s} apparent; kept {d} cache{s}, {s} apparent",
-            .{
-                verb,
-                stats.removals.len,
-                if (stats.removals.len == 1) "" else "s",
-                removed_size,
-                stats.remaining_count,
-                if (stats.remaining_count == 1) "" else "s",
-                remain_size,
-            },
-        );
+        try out.print("worktrees: {s} {d} cache{s}, ", .{
+            verb,
+            stats.removals.len,
+            if (stats.removals.len == 1) "" else "s",
+        });
+        try formatSize(out, stats.removed_bytes);
+        try out.writeAll(" apparent; kept ");
+        try out.print("{d} cache{s}, ", .{
+            stats.remaining_count,
+            if (stats.remaining_count == 1) "" else "s",
+        });
+        try formatSize(out, stats.remaining_bytes);
+        try out.writeAll(" apparent");
     }
     if (opts.max_size > 0) {
-        var budget_buf: [32]u8 = undefined;
-        const budget_text = try formatSize(&budget_buf, opts.max_size);
-        try out.print(" of {s} budget", .{budget_text});
+        try out.writeAll(" of ");
+        try formatSize(out, opts.max_size);
+        try out.writeAll(" budget");
     } else {
         try out.writeAll("; budget disabled");
     }
@@ -528,14 +525,13 @@ fn writeWorktreeResult(out: *Io.Writer, opts: gc.Options, stats: gc.Stats) !void
 
 fn writeStorePruneResult(out: *Io.Writer, dry_run: bool, stats: gc.Stats) !void {
     if (stats.store_files == 0) return;
-    var size_buf: [32]u8 = undefined;
-    const size_text = try formatSize(&size_buf, stats.store_bytes);
-    try out.print("{s} {d} unreferenced store blob{s}, {s}\n", .{
+    try out.print("{s} {d} unreferenced store blob{s}, ", .{
         if (dry_run) "would prune" else "pruned",
         stats.store_files,
         if (stats.store_files == 1) "" else "s",
-        size_text,
     });
+    try formatSize(out, stats.store_bytes);
+    try out.writeByte('\n');
 }
 
 fn gcExitCode(global_stats: gc.GlobalStats) u8 {
@@ -548,24 +544,23 @@ fn writeGlobalResult(
     global_stats: gc.GlobalStats,
     dry_run: bool,
 ) !void {
-    var used_buf: [32]u8 = undefined;
-    const used_text = try formatSize(&used_buf, global_stats.bytes);
-    var budget_buf: [32]u8 = undefined;
-    const budget_text = try formatSize(&budget_buf, budget);
     switch (global_stats.state) {
         .disabled => {},
-        .kept => try out.print("global: {s} of {s} apparent\n", .{
-            used_text,
-            budget_text,
-        }),
-        .would_reset => try out.print(
-            "global: would reset outputs and tool layers, {s} of {s} apparent\n",
-            .{ used_text, budget_text },
-        ),
-        .reset => try out.print(
-            "global: reset outputs and tool layers, {s} of {s} apparent\n",
-            .{ used_text, budget_text },
-        ),
+        .kept => {
+            try out.writeAll("global: ");
+            try writeGlobalApparent(out, global_stats.bytes, budget);
+            try out.writeByte('\n');
+        },
+        .would_reset => {
+            try out.writeAll("global: would reset outputs and tool layers, ");
+            try writeGlobalApparent(out, global_stats.bytes, budget);
+            try out.writeByte('\n');
+        },
+        .reset => {
+            try out.writeAll("global: reset outputs and tool layers, ");
+            try writeGlobalApparent(out, global_stats.bytes, budget);
+            try out.writeByte('\n');
+        },
         .busy, .failed => {
             const default_reason = if (global_stats.state == .busy)
                 "a build is running"
@@ -578,38 +573,43 @@ fn writeGlobalResult(
             if (global_stats.bytes == 0) {
                 try out.print("global: not collected: {s}\n", .{reason});
             } else {
-                try out.print("global: {s} of {s} apparent, not collected: {s}\n", .{
-                    used_text,
-                    budget_text,
-                    reason,
-                });
+                try out.writeAll("global: ");
+                try writeGlobalApparent(out, global_stats.bytes, budget);
+                try out.print(", not collected: {s}\n", .{reason});
             }
         },
     }
     if (global_stats.trash_entries > 0) {
-        var trash_buf: [32]u8 = undefined;
-        const trash_text = try formatSize(&trash_buf, global_stats.trash_bytes);
-        try out.print("global trash: {s} {d} entr{s}, {s} apparent\n", .{
+        try out.print("global trash: {s} {d} entr{s}, ", .{
             if (dry_run) "would remove" else "removed",
             global_stats.trash_entries,
             if (global_stats.trash_entries == 1) "y" else "ies",
-            trash_text,
         });
+        try formatSize(out, global_stats.trash_bytes);
+        try out.writeAll(" apparent\n");
     }
+}
+
+fn writeGlobalApparent(out: *Io.Writer, used: u64, budget: u64) !void {
+    try formatSize(out, used);
+    try out.writeAll(" of ");
+    try formatSize(out, budget);
+    try out.writeAll(" apparent");
 }
 
 fn writeCandidate(
     out: *Io.Writer,
+    scratch: *Io.Writer,
     verb: []const u8,
     bytes: u64,
     target: []const u8,
     reason: []const u8,
 ) !void {
-    var size_buf: [32]u8 = undefined;
-    const size_text = try formatSize(&size_buf, bytes);
+    scratch.end = 0;
+    try formatSize(scratch, bytes);
     try out.print("{s: <12} {s: >10}  {s}  ({s})\n", .{
         verb,
-        size_text,
+        scratch.buffered(),
         target,
         reason,
     });
@@ -648,22 +648,21 @@ fn runDedupe(ctx: Context, rest: []const []const u8, stdout: *Io.Writer, stderr:
     };
     defer store.unlockFile(sweep_lock);
     const stats = try dedupe.run(&store, ctx.alloc, opts);
-    var size_buf: [32]u8 = undefined;
-    const saved_size = try formatSize(&size_buf, stats.saved_bytes);
     if (stats.groups_linked == 0) {
         try stdout.print("no duplicate outputs across {d} scanned file{s}\n", .{
             stats.files_scanned,
             if (stats.files_scanned == 1) "" else "s",
         });
     } else {
-        try stdout.print("{s} {d} file{s} in {d} group{s}, {s} saved\n", .{
+        try stdout.print("{s} {d} file{s} in {d} group{s}, ", .{
             if (opts.dry_run) "would link" else "linked",
             stats.files_linked,
             if (stats.files_linked == 1) "" else "s",
             stats.groups_linked,
             if (stats.groups_linked == 1) "" else "s",
-            saved_size,
         });
+        try formatSize(stdout, stats.saved_bytes);
+        try stdout.writeAll(" saved\n");
     }
     if (stats.busy > 0) {
         try stdout.print("skipped {d} cache{s} in use\n", .{
@@ -672,14 +671,13 @@ fn runDedupe(ctx: Context, rest: []const []const u8, stdout: *Io.Writer, stderr:
         });
     }
     if (stats.store_files > 0) {
-        var store_buf: [32]u8 = undefined;
-        const store_size = try formatSize(&store_buf, stats.store_bytes);
-        try stdout.print("{s} {d} unreferenced store blob{s}, {s}\n", .{
+        try stdout.print("{s} {d} unreferenced store blob{s}, ", .{
             if (opts.dry_run) "would prune" else "pruned",
             stats.store_files,
             if (stats.store_files == 1) "" else "s",
-            store_size,
         });
+        try formatSize(stdout, stats.store_bytes);
+        try stdout.writeByte('\n');
     }
     return 0;
 }
@@ -772,6 +770,8 @@ fn collectStatus(
 ) !StatusSnapshot {
     const keys = try store.listKeys(ctx.alloc);
     var rows: ArrayList(StatusRow) = .empty;
+    var row_buf: [32]u8 = undefined;
+    var row_writer: Io.Writer = .fixed(&row_buf);
     var total: u64 = 0;
     var incomplete = false;
     for (keys) |key| {
@@ -805,8 +805,8 @@ fn collectStatus(
         try rows.append(ctx.alloc, .{
             .key = key,
             .checkout = if (rec) |r| r.checkout else key,
-            .size_text = try allocSize(ctx.alloc, measured.bytes),
-            .age = try allocAge(ctx.alloc, now_ns, last_used),
+            .size_text = try allocSize(ctx.alloc, &row_writer, measured.bytes),
+            .age = try allocAge(ctx.alloc, &row_writer, now_ns, last_used),
             .state = state,
         });
     }
@@ -820,18 +820,17 @@ fn writeStatusSummary(
     policy: wrap.Policy,
     snapshot: StatusSnapshot,
 ) !void {
-    var used_buf: [32]u8 = undefined;
-    const used_text = try formatSize(&used_buf, snapshot.total);
     try ctx.palette.paint(out, .bold, "worktrees:");
-    try out.print(" {d} cache{s}, {s} used", .{
+    try out.print(" {d} cache{s}, ", .{
         snapshot.rows.len,
         if (snapshot.rows.len == 1) "" else "s",
-        used_text,
     });
+    try formatSize(out, snapshot.total);
+    try out.writeAll(" used");
     if (policy.max_size > 0) {
-        var budget_buf: [32]u8 = undefined;
-        const budget_text = try formatSize(&budget_buf, policy.max_size);
-        try out.print(" of {s} budget", .{budget_text});
+        try out.writeAll(" of ");
+        try formatSize(out, policy.max_size);
+        try out.writeAll(" budget");
     } else {
         try out.writeAll("; budget disabled");
     }
@@ -892,18 +891,20 @@ fn pastIdle(now_ns: i64, last_used_ns: i64, idle_days: u32) bool {
     return delta > idle_ns;
 }
 
-fn allocSize(alloc: Allocator, bytes: u64) ![]const u8 {
-    var buf: [32]u8 = undefined;
-    const text = try formatSize(&buf, bytes);
-    return alloc.dupe(u8, text);
+fn allocSize(alloc: Allocator, scratch: *Io.Writer, bytes: u64) ![]const u8 {
+    scratch.end = 0;
+    try formatSize(scratch, bytes);
+    return alloc.dupe(u8, scratch.buffered());
 }
 
-fn allocAge(alloc: Allocator, now_ns: i64, then_ns: i64) ![]const u8 {
-    if (then_ns <= 0) return alloc.dupe(u8, "-");
-    var buf: [32]u8 = undefined;
-    var writer: Io.Writer = .fixed(&buf);
-    try units.writeAge(&writer, now_ns, then_ns);
-    return alloc.dupe(u8, writer.buffered());
+fn allocAge(alloc: Allocator, scratch: *Io.Writer, now_ns: i64, then_ns: i64) ![]const u8 {
+    scratch.end = 0;
+    if (then_ns <= 0) {
+        try scratch.writeAll("-");
+    } else {
+        try units.writeAge(scratch, now_ns, then_ns);
+    }
+    return alloc.dupe(u8, scratch.buffered());
 }
 
 fn writeSpaces(writer: *Io.Writer, count: usize) !void {
@@ -955,45 +956,35 @@ fn writeSpaceSummary(
     const global_incomplete = !shared_complete or !tools.complete or !runs.complete or
         (trash_present and !trash.complete);
 
-    var shared_buf: [32]u8 = undefined;
-    var tools_buf: [32]u8 = undefined;
-    var runs_buf: [32]u8 = undefined;
-    var store_buf: [32]u8 = undefined;
     try ctx.palette.paint(out, .bold, "global apparent:");
-    try out.print(" shared {s}, tools {s}, runs {s}", .{
-        try formatSize(&shared_buf, shared_bytes),
-        try formatSize(&tools_buf, tools.bytes),
-        try formatSize(&runs_buf, runs.bytes),
-    });
+    try out.writeAll(" shared ");
+    try formatSize(out, shared_bytes);
+    try out.writeAll(", tools ");
+    try formatSize(out, tools.bytes);
+    try out.writeAll(", runs ");
+    try formatSize(out, runs.bytes);
     if (trash_present) {
-        var trash_buf: [32]u8 = undefined;
-        try out.print(", trash {s}", .{try formatSize(&trash_buf, trash.bytes)});
+        try out.writeAll(", trash ");
+        try formatSize(out, trash.bytes);
     }
     if (global_incomplete) try out.writeAll(" (incomplete)");
     try out.writeByte('\n');
     if (global_max_size > 0) {
-        var used_buf: [32]u8 = undefined;
-        const used_text = try formatSize(&used_buf, shared_o.bytes +| tools.bytes);
-        var budget_buf: [32]u8 = undefined;
-        const budget_text = try formatSize(&budget_buf, global_max_size);
         try ctx.palette.paint(out, .bold, "global:");
-        try out.print(" {s} of {s} apparent{s}\n", .{
-            used_text,
-            budget_text,
+        try out.writeByte(' ');
+        try writeGlobalApparent(out, shared_o.bytes +| tools.bytes, global_max_size);
+        try out.print("{s}\n", .{
             if (!shared_o.complete or !tools.complete) " (incomplete)" else "",
         });
     }
     try ctx.palette.paint(out, .bold, "store apparent:");
-    try out.print(" {s}{s}\n", .{
-        try formatSize(&store_buf, store_bytes.bytes),
-        if (store_bytes.complete) "" else " (incomplete)",
-    });
+    try out.writeByte(' ');
+    try formatSize(out, store_bytes.bytes);
+    try out.print("{s}\n", .{if (store_bytes.complete) "" else " (incomplete)"});
 }
 
-fn formatSize(buf: *[32]u8, bytes: u64) ![]const u8 {
-    var writer: Io.Writer = .fixed(buf);
-    try units.writeSize(&writer, bytes);
-    return writer.buffered();
+fn formatSize(out: *Io.Writer, bytes: u64) !void {
+    try units.writeSize(out, bytes);
 }
 
 fn runSetup(ctx: Context, rest: []const []const u8, stdout: *Io.Writer, stderr: *Io.Writer) !u8 {
@@ -1178,18 +1169,17 @@ test "gc errors quote the option and point at gc help" {
         "Run 'shed gc --help' for options.",
     ) != null);
 
-    var err_buf2: [4096]u8 = undefined;
-    var err_writer2: Io.Writer = .fixed(&err_buf2);
+    err_writer.end = 0;
     const bad = try runCli(.{
         .io = io,
         .alloc = alloc,
         .env = &env,
         .cwd = "/",
         .self_exe = null,
-    }, "shed", &.{ "gc", "--idle-days", "nope" }, &out_writer, &err_writer2);
+    }, "shed", &.{ "gc", "--idle-days", "nope" }, &out_writer, &err_writer);
     try testing.expectEqual(@as(u8, 1), bad);
     try testing.expectStringStartsWith(
-        err_writer2.buffered(),
+        err_writer.buffered(),
         "shed gc: invalid --idle-days 'nope': expected a whole number of days\n",
     );
 }
@@ -1304,24 +1294,23 @@ test "status lists managed caches and apparent layer bytes" {
     const trash_dir = try Io.Dir.path.join(alloc, &.{ p.root, ".trash" });
     try writeTestFile(alloc, io, trash_dir, "leftover", "ab");
     try env.put("SHED_GLOBAL_MAX_SIZE", "1G");
-    var budget_buf: [4096]u8 = undefined;
-    var budget_writer: Io.Writer = .fixed(&budget_buf);
+    out_writer.end = 0;
     const budget_code = try runCli(.{
         .io = io,
         .alloc = alloc,
         .env = &env,
         .cwd = root,
         .self_exe = null,
-    }, "shed", &.{"status"}, &budget_writer, &err_writer);
+    }, "shed", &.{"status"}, &out_writer, &err_writer);
     try testing.expectEqual(@as(u8, 0), budget_code);
     try testing.expect(mem.find(
         u8,
-        budget_writer.buffered(),
+        out_writer.buffered(),
         "global apparent: shared 7 B, tools 5 B, runs 6 B, trash 2 B\n",
     ) != null);
     try testing.expect(mem.find(
         u8,
-        budget_writer.buffered(),
+        out_writer.buffered(),
         "global: 8 B of 1 GiB apparent\n",
     ) != null);
 }
@@ -1466,10 +1455,7 @@ test "status puts state before checkout and distinguishes idle from in use" {
     try testing.expect(mem.find(u8, rendered, busy) != null);
     try testing.expect(mem.find(u8, rendered, "\x1b[") == null);
 
-    var tty_buf: [8192]u8 = undefined;
-    var tty_writer: Io.Writer = .fixed(&tty_buf);
-    var tty_err_buf: [1024]u8 = undefined;
-    var tty_err_writer: Io.Writer = .fixed(&tty_err_buf);
+    out_writer.end = 0;
     const tty_code = try runCli(.{
         .io = io,
         .alloc = alloc,
@@ -1477,10 +1463,10 @@ test "status puts state before checkout and distinguishes idle from in use" {
         .cwd = root,
         .self_exe = null,
         .palette = .{ .enabled = true },
-    }, "shed", &.{"status"}, &tty_writer, &tty_err_writer);
+    }, "shed", &.{"status"}, &out_writer, &err_writer);
     try testing.expectEqual(@as(u8, 0), tty_code);
-    try testing.expect(mem.find(u8, tty_writer.buffered(), "\x1b[1m") != null);
-    try testing.expect(mem.find(u8, tty_writer.buffered(), "\x1b[") != null);
+    try testing.expect(mem.find(u8, out_writer.buffered(), "\x1b[1m") != null);
+    try testing.expect(mem.find(u8, out_writer.buffered(), "\x1b[") != null);
 }
 
 test "global result lines report aggregate state and reason" {
@@ -1489,41 +1475,37 @@ test "global result lines report aggregate state and reason" {
     try writeGlobalResult(&writer, 0, .{ .state = .disabled }, false);
     try testing.expectEqual(@as(usize, 0), writer.buffered().len);
 
-    var kept_buf: [512]u8 = undefined;
-    var kept: Io.Writer = .fixed(&kept_buf);
-    try writeGlobalResult(&kept, 40 * 1024 * 1024 * 1024, .{
+    writer.end = 0;
+    try writeGlobalResult(&writer, 40 * 1024 * 1024 * 1024, .{
         .state = .kept,
         .bytes = 31 * 1024 * 1024 * 1024,
     }, false);
-    try testing.expectEqualStrings("global: 31 GiB of 40 GiB apparent\n", kept.buffered());
+    try testing.expectEqualStrings("global: 31 GiB of 40 GiB apparent\n", writer.buffered());
 
-    var busy_buf: [512]u8 = undefined;
-    var busy: Io.Writer = .fixed(&busy_buf);
-    try writeGlobalResult(&busy, 40 * 1024 * 1024 * 1024, .{
+    writer.end = 0;
+    try writeGlobalResult(&writer, 40 * 1024 * 1024 * 1024, .{
         .state = .busy,
         .bytes = 74 * 1024 * 1024 * 1024,
         .reason = "a build is running",
     }, true);
     try testing.expectEqualStrings(
         "global: 74 GiB of 40 GiB apparent, not collected: a build is running\n",
-        busy.buffered(),
+        writer.buffered(),
     );
 
-    var unmeasured_buf: [512]u8 = undefined;
-    var unmeasured: Io.Writer = .fixed(&unmeasured_buf);
-    try writeGlobalResult(&unmeasured, 40 * 1024 * 1024 * 1024, .{
+    writer.end = 0;
+    try writeGlobalResult(&writer, 40 * 1024 * 1024 * 1024, .{
         .state = .busy,
         .bytes = 0,
         .reason = "a build is running",
     }, true);
     try testing.expectEqualStrings(
         "global: not collected: a build is running\n",
-        unmeasured.buffered(),
+        writer.buffered(),
     );
 
-    var reset_buf: [512]u8 = undefined;
-    var reset: Io.Writer = .fixed(&reset_buf);
-    try writeGlobalResult(&reset, 40 * 1024 * 1024 * 1024, .{
+    writer.end = 0;
+    try writeGlobalResult(&writer, 40 * 1024 * 1024 * 1024, .{
         .state = .would_reset,
         .bytes = 74 * 1024 * 1024 * 1024,
         .trash_entries = 2,
@@ -1532,7 +1514,7 @@ test "global result lines report aggregate state and reason" {
     try testing.expectEqualStrings(
         "global: would reset outputs and tool layers, 74 GiB of 40 GiB apparent\n" ++
             "global trash: would remove 2 entries, 1 KiB apparent\n",
-        reset.buffered(),
+        writer.buffered(),
     );
 }
 
