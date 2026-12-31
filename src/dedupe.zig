@@ -8,16 +8,23 @@
 //! (`z/`) are never touched: Zig writes all three in place.
 
 const std = @import("std");
+const ArrayList = std.ArrayList;
+const AutoHashMap = std.AutoHashMap;
 const Blake3 = std.crypto.hash.Blake3;
+const fmt = std.fmt;
+const ArenaAllocator = std.heap.ArenaAllocator;
+const Io = std.Io;
+const mem = std.mem;
+const Allocator = mem.Allocator;
+const process = std.process;
+const Child = process.Child;
+const testing = std.testing;
 
 const lease_test = @import("lease_test.zig");
 const Store = @import("Store.zig");
 const tree = @import("tree.zig");
 
 const log = std.log.scoped(.shed);
-const Io = std.Io;
-const Allocator = std.mem.Allocator;
-const testing = std.testing;
 
 // ast-grep-ignore: public-struct-field-default -- options bag: callers override one knob
 pub const Options = struct {
@@ -58,10 +65,10 @@ pub fn run(store: *Store, alloc: Allocator, opts: Options) !Stats {
     try store.ensure();
 
     var stats: Stats = .empty;
-    var leases: std.ArrayList(Store.Lease) = .empty;
+    var leases: ArrayList(Store.Lease) = .empty;
     defer for (leases.items) |*lease| lease.release();
 
-    var entries: std.ArrayList(Entry) = .empty;
+    var entries: ArrayList(Entry) = .empty;
     const keys = try store.listKeys(alloc);
     for (keys) |key| {
         const rec = store.readRecord(alloc, key);
@@ -102,11 +109,11 @@ pub fn run(store: *Store, alloc: Allocator, opts: Options) !Stats {
         }
     }
 
-    std.mem.sort(Entry, entries.items, {}, bySizeThenPath);
+    mem.sort(Entry, entries.items, {}, bySizeThenPath);
 
     stats.files_scanned = entries.items.len;
     const store_dir = try store.storeDir(alloc);
-    var inode_hashes: std.AutoHashMap(u64, [32]u8) = .init(alloc);
+    var inode_hashes: AutoHashMap(u64, [32]u8) = .init(alloc);
 
     var start: usize = 0;
     while (start < entries.items.len) {
@@ -135,7 +142,7 @@ pub fn run(store: *Store, alloc: Allocator, opts: Options) !Stats {
 
 fn bySizeThenPath(_: void, a: Entry, b: Entry) bool {
     if (a.size != b.size) return a.size < b.size;
-    return std.mem.order(u8, a.path, b.path) == .lt;
+    return mem.order(u8, a.path, b.path) == .lt;
 }
 
 fn dedupeSizeGroup(
@@ -143,12 +150,12 @@ fn dedupeSizeGroup(
     alloc: Allocator,
     store_dir: []const u8,
     group: []const Entry,
-    inode_hashes: *std.AutoHashMap(u64, [32]u8),
+    inode_hashes: *AutoHashMap(u64, [32]u8),
     opts: Options,
     stats: *Stats,
 ) !void {
     inode_hashes.clearRetainingCapacity();
-    var by_hash: std.AutoHashMap([32]u8, std.ArrayList(usize)) = .init(alloc);
+    var by_hash: AutoHashMap([32]u8, ArrayList(usize)) = .init(alloc);
 
     for (group, 0..) |entry, index| {
         const digest = inode_hashes.get(entry.inode) orelse blk: {
@@ -182,7 +189,7 @@ fn linkHashGroup(
     stats: *Stats,
 ) !void {
     const canonical = group[list[0]];
-    var distinct_inodes: std.AutoHashMap(u64, void) = .init(alloc);
+    var distinct_inodes: AutoHashMap(u64, void) = .init(alloc);
     for (list) |index| {
         try distinct_inodes.put(group[index].inode, {});
     }
@@ -200,7 +207,7 @@ fn linkHashGroup(
     stats.groups_linked += 1;
     if (opts.dry_run) return;
 
-    const hex = std.fmt.bytesToHex(digest, .lower);
+    const hex = fmt.bytesToHex(digest, .lower);
     const shard = try Io.Dir.path.join(alloc, &.{ store_dir, hex[0..2] });
     try Io.Dir.cwd().createDirPath(store.io, shard);
     const blob_path = try Io.Dir.path.join(alloc, &.{ shard, &hex });
@@ -230,7 +237,7 @@ fn linkHashGroup(
 fn replaceWithLink(alloc: Allocator, io: Io, dest_path: []const u8, blob_path: []const u8) !void {
     var random: [8]u8 = undefined;
     io.random(&random);
-    const suffix = std.fmt.bytesToHex(random, .lower);
+    const suffix = fmt.bytesToHex(random, .lower);
     const dir_name = Io.Dir.path.dirname(dest_path) orelse ".";
     const base_name = Io.Dir.path.basename(dest_path);
     const temp_name = try alloc.print("{s}.shed-link-{s}", .{ base_name, suffix });
@@ -290,7 +297,7 @@ fn writeRecord(store: *Store, key: []const u8, checkout: []const u8) !void {
 }
 
 test "dedupe hardlinks identical outputs through the store" {
-    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    var arena_state: ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const alloc = arena_state.allocator();
     const io = testing.io;
@@ -324,7 +331,7 @@ test "dedupe hardlinks identical outputs through the store" {
 }
 
 test "dedupe dry run leaves files alone" {
-    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    var arena_state: ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const alloc = arena_state.allocator();
     const io = testing.io;
@@ -352,7 +359,7 @@ test "dedupe dry run leaves files alone" {
 }
 
 test "dedupe skips a cache marked incremental" {
-    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    var arena_state: ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const alloc = arena_state.allocator();
     const io = testing.io;
@@ -399,7 +406,7 @@ fn spawnDedupeHelper(
     test_name: []const u8,
     root: []const u8,
     key: []const u8,
-) !std.process.Child {
+) !Child {
     var env = try lease_test.environment(alloc);
     _ = env.orderedRemove("TESTINGX_FILTER");
     _ = env.orderedRemove("TESTINGX_SKIP");
@@ -411,7 +418,7 @@ fn spawnDedupeHelper(
 
 test "dedupe skips a live cache across processes" {
     const test_name = "dedupe skips a live cache across processes";
-    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    var arena_state: ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const alloc = arena_state.allocator();
     const io = testing.io;
@@ -458,7 +465,7 @@ test "dedupe skips a live cache across processes" {
 
 test "dedupe proceeds after a lease holder is interrupted" {
     const test_name = "dedupe proceeds after a lease holder is interrupted";
-    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    var arena_state: ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const alloc = arena_state.allocator();
     const io = testing.io;

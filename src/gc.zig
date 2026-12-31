@@ -11,8 +11,13 @@
 //! and then fails on a missing output.
 
 const std = @import("std");
+const ArrayList = std.ArrayList;
+const AutoHashMap = std.AutoHashMap;
+const fmt = std.fmt;
+const ArenaAllocator = std.heap.ArenaAllocator;
 const Io = std.Io;
-const Allocator = std.mem.Allocator;
+const mem = std.mem;
+const Allocator = mem.Allocator;
 const testing = std.testing;
 
 const global = @import("global.zig");
@@ -126,7 +131,7 @@ pub fn collect(store: *Store, alloc: Allocator, opts: Options, now_ns: i64) !Sta
     };
 
     const keys = try store.listKeys(alloc);
-    var entries: std.ArrayList(Entry) = .empty;
+    var entries: ArrayList(Entry) = .empty;
     var total_bytes: u64 = 0;
     for (keys) |key| {
         const dir = try store.entryDir(alloc, key);
@@ -148,7 +153,7 @@ pub fn collect(store: *Store, alloc: Allocator, opts: Options, now_ns: i64) !Sta
         total_bytes +|= size;
     }
 
-    var marks: std.ArrayList(Mark) = .empty;
+    var marks: ArrayList(Mark) = .empty;
     const marked = try alloc.alloc(bool, entries.items.len);
     @memset(marked, false);
 
@@ -170,11 +175,11 @@ pub fn collect(store: *Store, alloc: Allocator, opts: Options, now_ns: i64) !Sta
     }
 
     if (opts.max_size > 0 and remaining_bytes > opts.max_size) {
-        var order: std.ArrayList(usize) = .empty;
+        var order: ArrayList(usize) = .empty;
         for (entries.items, 0..) |_, i| {
             if (!marked[i]) try order.append(alloc, i);
         }
-        std.mem.sort(usize, order.items, entries.items, oldestFirst);
+        mem.sort(usize, order.items, entries.items, oldestFirst);
         for (order.items) |i| {
             if (remaining_bytes <= opts.max_size) break;
             try marks.append(alloc, .{ .index = i, .reason = .over_budget });
@@ -192,8 +197,8 @@ pub fn collect(store: *Store, alloc: Allocator, opts: Options, now_ns: i64) !Sta
     stats.remaining_count = entries.items.len;
     stats.remaining_bytes = total_bytes;
 
-    var removals: std.ArrayList(Removal) = .empty;
-    var trash_paths: std.ArrayList([]const u8) = .empty;
+    var removals: ArrayList(Removal) = .empty;
+    var trash_paths: ArrayList([]const u8) = .empty;
 
     {
         const coord = try store.lockCoordination();
@@ -290,13 +295,13 @@ fn oldestFirst(entries: []const Entry, a: usize, b: usize) bool {
     if (entries[a].last_used_ns != entries[b].last_used_ns) {
         return entries[a].last_used_ns < entries[b].last_used_ns;
     }
-    return std.mem.order(u8, entries[a].key, entries[b].key) == .lt;
+    return mem.order(u8, entries[a].key, entries[b].key) == .lt;
 }
 
 fn uniqueTrashPath(alloc: Allocator, io: Io, trash_dir: []const u8, key: []const u8) ![]const u8 {
     var random: [8]u8 = undefined;
     io.random(&random);
-    const hex = std.fmt.bytesToHex(random, .lower);
+    const hex = fmt.bytesToHex(random, .lower);
     const name = try alloc.print("{s}-{s}", .{ key, hex });
     return Io.Dir.path.join(alloc, &.{ trash_dir, name });
 }
@@ -382,8 +387,8 @@ fn removedLinks(
     store: *Store,
     alloc: Allocator,
     removals: []const Removal,
-) !std.AutoHashMap(u64, u64) {
-    var links: std.AutoHashMap(u64, u64) = .init(alloc);
+) !AutoHashMap(u64, u64) {
+    var links: AutoHashMap(u64, u64) = .init(alloc);
     for (removals) |removal| {
         const cache = try store.cacheDir(alloc, removal.key);
         try countCacheLinks(store, alloc, cache, &links);
@@ -395,7 +400,7 @@ fn countCacheLinks(
     store: *Store,
     alloc: Allocator,
     cache: []const u8,
-    links: *std.AutoHashMap(u64, u64),
+    links: *AutoHashMap(u64, u64),
 ) !void {
     var dir = Io.Dir.cwd().openDir(store.io, cache, .{ .iterate = true }) catch |err| switch (err) {
         error.FileNotFound => return,
@@ -463,7 +468,7 @@ fn makeRunLease(alloc: Allocator, io: Io, run_dir: []const u8) !void {
 }
 
 test "collect removes a cache whose checkout is gone" {
-    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    var arena_state: ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const alloc = arena_state.allocator();
     const io = testing.io;
@@ -494,7 +499,7 @@ test "collect removes a cache whose checkout is gone" {
 }
 
 test "collect removes an idle cache" {
-    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    var arena_state: ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const alloc = arena_state.allocator();
     const io = testing.io;
@@ -519,7 +524,7 @@ test "collect removes an idle cache" {
 }
 
 test "collect keeps a busy cache and takes it later" {
-    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    var arena_state: ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const alloc = arena_state.allocator();
     const io = testing.io;
@@ -548,7 +553,7 @@ test "collect keeps a busy cache and takes it later" {
 }
 
 test "collect evicts least recently used caches over the budget" {
-    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    var arena_state: ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const alloc = arena_state.allocator();
     const io = testing.io;
@@ -578,7 +583,7 @@ test "collect evicts least recently used caches over the budget" {
 }
 
 test "collect removes stale overlay runs and keeps fresh ones" {
-    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    var arena_state: ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const alloc = arena_state.allocator();
     const io = testing.io;
@@ -621,7 +626,7 @@ test "collect removes stale overlay runs and keeps fresh ones" {
 }
 
 test "dry run reports removals without touching the cache" {
-    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    var arena_state: ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const alloc = arena_state.allocator();
     const io = testing.io;
@@ -667,7 +672,7 @@ test "dry run reports removals without touching the cache" {
 }
 
 test "dry run includes store blobs released by selected caches" {
-    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    var arena_state: ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const alloc = arena_state.allocator();
     const io = testing.io;

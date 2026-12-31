@@ -2,10 +2,15 @@
 //! collected.
 
 const std = @import("std");
+const ArrayList = std.ArrayList;
 const ascii = std.ascii;
+const ArenaAllocator = std.heap.ArenaAllocator;
 const Io = std.Io;
-const Allocator = std.mem.Allocator;
-const EnvironMap = std.process.Environ.Map;
+const mem = std.mem;
+const Allocator = mem.Allocator;
+const stringToEnum = std.meta.stringToEnum;
+const process = std.process;
+const EnvironMap = process.Environ.Map;
 const testing = std.testing;
 const builtin = @import("builtin");
 const build_options = @import("build_options");
@@ -26,6 +31,16 @@ const wrap = @import("wrap.zig");
 const log = std.log.scoped(.shed);
 
 pub const version_text = build_options.version;
+
+const Command = enum {
+    zig,
+    gc,
+    dedupe,
+    status,
+    setup,
+    version,
+    help,
+};
 
 const help_text =
     \\shed - manage Zig's local build caches
@@ -159,7 +174,7 @@ pub const Context = struct {
     palette: term.Palette = .init,
 };
 
-pub fn main(init: std.process.Init) !u8 {
+pub fn main(init: process.Init) !u8 {
     const io = init.io;
     const alloc = init.arena.allocator();
 
@@ -179,8 +194,8 @@ pub fn main(init: std.process.Init) !u8 {
         return 1;
     }
 
-    const cwd = std.process.currentPathAlloc(io, alloc) catch ".";
-    const self_exe = std.process.executablePathAlloc(io, alloc) catch null;
+    const cwd = process.currentPathAlloc(io, alloc) catch ".";
+    const self_exe = process.executablePathAlloc(io, alloc) catch null;
     const palette: term.Palette = .detect(.auto, io, .stdout(), init.environ_map);
 
     const ctx: Context = .{
@@ -225,26 +240,32 @@ pub fn runCli(
         try writeMissingCommand(stderr);
         return 1;
     }
-    const command = argv[0];
+    const name = argv[0];
     const rest = argv[1..];
+    const command: Command = if (mem.eql(u8, name, "--version"))
+        .version
+    else if (mem.eql(u8, name, "--help") or mem.eql(u8, name, "-h"))
+        .help
+    else
+        stringToEnum(Command, name) orelse {
+            try writeUnknownCommand(stderr, name);
+            return 1;
+        };
 
-    if (std.mem.eql(u8, command, "zig")) return runWrap(ctx, rest, stderr);
-    if (std.mem.eql(u8, command, "gc")) return runGc(ctx, rest, stdout, stderr);
-    if (std.mem.eql(u8, command, "dedupe")) return runDedupe(ctx, rest, stdout, stderr);
-    if (std.mem.eql(u8, command, "status")) return runStatus(ctx, rest, stdout, stderr);
-    if (std.mem.eql(u8, command, "setup")) return runSetup(ctx, rest, stdout, stderr);
-    if (std.mem.eql(u8, command, "version") or std.mem.eql(u8, command, "--version")) {
-        try stdout.print("shed {s}\n", .{version_text});
-        return 0;
-    }
-    if (std.mem.eql(u8, command, "--help") or std.mem.eql(u8, command, "-h")) {
-        try stdout.writeAll(help_text);
-        return 0;
-    }
-    if (std.mem.eql(u8, command, "help")) return runHelp(rest, stdout, stderr);
+    return switch (command) {
+        .zig => runWrap(ctx, rest, stderr),
+        .gc => runGc(ctx, rest, stdout, stderr),
+        .dedupe => runDedupe(ctx, rest, stdout, stderr),
+        .status => runStatus(ctx, rest, stdout, stderr),
+        .setup => runSetup(ctx, rest, stdout, stderr),
+        .version => runVersion(stdout),
+        .help => runHelp(rest, stdout, stderr),
+    };
+}
 
-    try writeUnknownCommand(stderr, command);
-    return 1;
+fn runVersion(stdout: *Io.Writer) !u8 {
+    try stdout.print("shed {s}\n", .{version_text});
+    return 0;
 }
 
 fn writeMissingCommand(stderr: *Io.Writer) !void {
@@ -267,24 +288,19 @@ fn runHelp(argv: []const []const u8, stdout: *Io.Writer, stderr: *Io.Writer) !u8
         return 1;
     }
     const name = argv[0];
-    if (std.mem.eql(u8, name, "zig")) {
-        try stdout.writeAll(zig_help);
-    } else if (std.mem.eql(u8, name, "gc")) {
-        try stdout.writeAll(gc_help);
-    } else if (std.mem.eql(u8, name, "dedupe")) {
-        try stdout.writeAll(dedupe_help);
-    } else if (std.mem.eql(u8, name, "status")) {
-        try stdout.writeAll(status_help);
-    } else if (std.mem.eql(u8, name, "setup")) {
-        try stdout.writeAll(setup_help);
-    } else if (std.mem.eql(u8, name, "version")) {
-        try stdout.writeAll(version_help);
-    } else if (std.mem.eql(u8, name, "help")) {
-        try stdout.writeAll(help_help);
-    } else {
+    const command = stringToEnum(Command, name) orelse {
         try writeUnknownCommand(stderr, name);
         return 1;
-    }
+    };
+    try stdout.writeAll(switch (command) {
+        .zig => zig_help,
+        .gc => gc_help,
+        .dedupe => dedupe_help,
+        .status => status_help,
+        .setup => setup_help,
+        .version => version_help,
+        .help => help_help,
+    });
     return 0;
 }
 
@@ -293,7 +309,7 @@ fn printHint(writer: *Io.Writer, command: []const u8, what: []const u8) !void {
 }
 
 fn isZigName(base: []const u8) bool {
-    if (std.mem.eql(u8, base, "zig")) return true;
+    if (mem.eql(u8, base, "zig")) return true;
     return builtin.os.tag == .windows and ascii.eqlIgnoreCase(base, "zig.exe");
 }
 
@@ -321,70 +337,11 @@ fn storeFor(ctx: Context) !Store {
 }
 
 fn runGc(ctx: Context, rest: []const []const u8, stdout: *Io.Writer, stderr: *Io.Writer) !u8 {
-    const policy = wrap.policyFromEnv(ctx.env, stderr);
-    var opts: gc.Options = .{
-        .idle_days = policy.idle_days,
-        .max_size = policy.max_size,
-        .global_max_size = policy.global_max_size,
-    };
-    var cursor: cli.Args = .fromSlice(rest);
-    while (cursor.next()) |tok| switch (tok) {
-        .positional => |value| {
-            try stderr.print("shed gc: unexpected argument '{s}'\n", .{value});
-            try printHint(stderr, "gc", "options");
-            return 1;
-        },
-        .option => |opt| {
-            if (opt.isSwitch("dry-run", 'n')) {
-                opts.dry_run = true;
-            } else if (opt.isSwitch("help", 'h')) {
-                try stdout.writeAll(gc_help);
-                return 0;
-            } else if (opt.is("idle-days", null)) {
-                const value = cursor.takeValue(opt) orelse {
-                    try stderr.writeAll("shed gc: --idle-days needs a value\n");
-                    try printHint(stderr, "gc", "options");
-                    return 1;
-                };
-                opts.idle_days = stdx.fmt.atoi(u32, value) catch {
-                    try stderr.print(
-                        "shed gc: invalid --idle-days '{s}': expected a whole number of days\n",
-                        .{value},
-                    );
-                    return 1;
-                };
-            } else if (opt.is("max-size", null)) {
-                const value = cursor.takeValue(opt) orelse {
-                    try stderr.writeAll("shed gc: --max-size needs a value\n");
-                    try printHint(stderr, "gc", "options");
-                    return 1;
-                };
-                opts.max_size = units.parseSize(value) catch {
-                    try stderr.print(
-                        "shed gc: invalid --max-size '{s}': expected a size like 20GiB\n",
-                        .{value},
-                    );
-                    return 1;
-                };
-            } else if (opt.is("global-max-size", null)) {
-                const value = cursor.takeValue(opt) orelse {
-                    try stderr.writeAll("shed gc: --global-max-size needs a value\n");
-                    try printHint(stderr, "gc", "options");
-                    return 1;
-                };
-                opts.global_max_size = units.parseSize(value) catch {
-                    try stderr.print(
-                        "shed gc: invalid --global-max-size '{s}': expected a size like 20GiB\n",
-                        .{value},
-                    );
-                    return 1;
-                };
-            } else {
-                try stderr.print("shed gc: unknown option '{f}'\n", .{opt});
-                try printHint(stderr, "gc", "options");
-                return 1;
-            }
-        },
+    const parsed = try parseGcOptions(ctx.env, rest, stdout, stderr);
+    const opts = switch (parsed) {
+        .options => |value| value,
+        .help => return 0,
+        .usage => return 1,
     };
 
     var store = try storeFor(ctx);
@@ -399,45 +356,144 @@ fn runGc(ctx: Context, rest: []const []const u8, stdout: *Io.Writer, stderr: *Io
     if (!opts.dry_run) {
         store.markSwept() catch |err| log.debug("sweep stamp was not written: {t}", .{err});
     }
+    try writeGcReport(stdout, opts, stats);
+    return gcExitCode(stats.global);
+}
 
+const GcArgs = union(enum) {
+    options: gc.Options,
+    help,
+    usage,
+};
+
+fn parseGcOptions(
+    env: *const EnvironMap,
+    rest: []const []const u8,
+    stdout: *Io.Writer,
+    stderr: *Io.Writer,
+) !GcArgs {
+    const policy = wrap.policyFromEnv(env, stderr);
+    var opts: gc.Options = .{
+        .idle_days = policy.idle_days,
+        .max_size = policy.max_size,
+        .global_max_size = policy.global_max_size,
+    };
+    var cursor: cli.Args = .fromSlice(rest);
+    while (cursor.next()) |tok| switch (tok) {
+        .positional => |value| {
+            try stderr.print("shed gc: unexpected argument '{s}'\n", .{value});
+            try printHint(stderr, "gc", "options");
+            return .usage;
+        },
+        .option => |opt| {
+            if (opt.isSwitch("dry-run", 'n')) {
+                opts.dry_run = true;
+            } else if (opt.isSwitch("help", 'h')) {
+                try stdout.writeAll(gc_help);
+                return .help;
+            } else if (opt.is("idle-days", null)) {
+                const value = cursor.takeValue(opt) orelse {
+                    try stderr.writeAll("shed gc: --idle-days needs a value\n");
+                    try printHint(stderr, "gc", "options");
+                    return .usage;
+                };
+                opts.idle_days = stdx.fmt.atoi(u32, value) catch {
+                    try stderr.print(
+                        "shed gc: invalid --idle-days '{s}': expected a whole number of days\n",
+                        .{value},
+                    );
+                    return .usage;
+                };
+            } else if (opt.is("max-size", null)) {
+                const value = cursor.takeValue(opt) orelse {
+                    try stderr.writeAll("shed gc: --max-size needs a value\n");
+                    try printHint(stderr, "gc", "options");
+                    return .usage;
+                };
+                opts.max_size = units.parseSize(value) catch {
+                    try stderr.print(
+                        "shed gc: invalid --max-size '{s}': expected a size like 20GiB\n",
+                        .{value},
+                    );
+                    return .usage;
+                };
+            } else if (opt.is("global-max-size", null)) {
+                const value = cursor.takeValue(opt) orelse {
+                    try stderr.writeAll("shed gc: --global-max-size needs a value\n");
+                    try printHint(stderr, "gc", "options");
+                    return .usage;
+                };
+                opts.global_max_size = units.parseSize(value) catch {
+                    try stderr.print(
+                        "shed gc: invalid --global-max-size '{s}': expected a size like 20GiB\n",
+                        .{value},
+                    );
+                    return .usage;
+                };
+            } else {
+                try stderr.print("shed gc: unknown option '{f}'\n", .{opt});
+                try printHint(stderr, "gc", "options");
+                return .usage;
+            }
+        },
+    };
+    return .{ .options = opts };
+}
+
+fn writeGcReport(out: *Io.Writer, opts: gc.Options, stats: gc.Stats) !void {
     const verb = if (opts.dry_run) "would remove" else "removed";
     for (stats.removals) |removal| {
         try writeCandidate(
-            stdout,
+            out,
             verb,
             removal.bytes,
             removal.checkout orelse removal.key,
             removal.reason.label(),
         );
     }
-
-    try writeGlobalResult(stdout, opts.global_max_size, stats.global, opts.dry_run);
-
-    if (stats.stale_runs > 0) {
-        var size_buf: [32]u8 = undefined;
-        const size_text = try formatSize(&size_buf, stats.stale_run_bytes);
-        try stdout.print("stale runs: {s} {d} run{s}, {s} apparent\n", .{
-            if (opts.dry_run) "would remove" else "removed",
-            stats.stale_runs,
-            if (stats.stale_runs == 1) "" else "s",
-            size_text,
+    try writeGlobalResult(out, opts.global_max_size, stats.global, opts.dry_run);
+    try writeStaleRunsResult(out, opts.dry_run, stats);
+    try writeTrashResult(out, opts.dry_run, stats);
+    try writeWorktreeResult(out, opts, stats);
+    if (stats.busy > 0) {
+        try out.print("skipped {d} cache{s} in use\n", .{
+            stats.busy,
+            if (stats.busy == 1) "" else "s",
         });
     }
-    if (stats.trash_entries > 0) {
-        var size_buf: [32]u8 = undefined;
-        const size_text = try formatSize(&size_buf, stats.trash_bytes);
-        try stdout.print("trash: {s} {d} entr{s}, {s} apparent\n", .{
-            if (opts.dry_run) "would remove" else "removed",
-            stats.trash_entries,
-            if (stats.trash_entries == 1) "y" else "ies",
-            size_text,
-        });
-    }
+    try writeStorePruneResult(out, opts.dry_run, stats);
+}
 
+fn writeStaleRunsResult(out: *Io.Writer, dry_run: bool, stats: gc.Stats) !void {
+    if (stats.stale_runs == 0) return;
+    var size_buf: [32]u8 = undefined;
+    const size_text = try formatSize(&size_buf, stats.stale_run_bytes);
+    try out.print("stale runs: {s} {d} run{s}, {s} apparent\n", .{
+        if (dry_run) "would remove" else "removed",
+        stats.stale_runs,
+        if (stats.stale_runs == 1) "" else "s",
+        size_text,
+    });
+}
+
+fn writeTrashResult(out: *Io.Writer, dry_run: bool, stats: gc.Stats) !void {
+    if (stats.trash_entries == 0) return;
+    var size_buf: [32]u8 = undefined;
+    const size_text = try formatSize(&size_buf, stats.trash_bytes);
+    try out.print("trash: {s} {d} entr{s}, {s} apparent\n", .{
+        if (dry_run) "would remove" else "removed",
+        stats.trash_entries,
+        if (stats.trash_entries == 1) "y" else "ies",
+        size_text,
+    });
+}
+
+fn writeWorktreeResult(out: *Io.Writer, opts: gc.Options, stats: gc.Stats) !void {
+    const verb = if (opts.dry_run) "would remove" else "removed";
     if (stats.removals.len == 0) {
         var remain_buf: [32]u8 = undefined;
         const remain_size = try formatSize(&remain_buf, stats.remaining_bytes);
-        try stdout.print("worktrees: nothing to collect, {d} cache{s}, {s} apparent", .{
+        try out.print("worktrees: nothing to collect, {d} cache{s}, {s} apparent", .{
             stats.remaining_count,
             if (stats.remaining_count == 1) "" else "s",
             remain_size,
@@ -447,7 +503,7 @@ fn runGc(ctx: Context, rest: []const []const u8, stdout: *Io.Writer, stderr: *Io
         const removed_size = try formatSize(&removed_buf, stats.removed_bytes);
         var remain_buf: [32]u8 = undefined;
         const remain_size = try formatSize(&remain_buf, stats.remaining_bytes);
-        try stdout.print(
+        try out.print(
             "worktrees: {s} {d} cache{s}, {s} apparent; kept {d} cache{s}, {s} apparent",
             .{
                 verb,
@@ -463,28 +519,23 @@ fn runGc(ctx: Context, rest: []const []const u8, stdout: *Io.Writer, stderr: *Io
     if (opts.max_size > 0) {
         var budget_buf: [32]u8 = undefined;
         const budget_text = try formatSize(&budget_buf, opts.max_size);
-        try stdout.print(" of {s} budget", .{budget_text});
+        try out.print(" of {s} budget", .{budget_text});
     } else {
-        try stdout.writeAll("; budget disabled");
+        try out.writeAll("; budget disabled");
     }
-    try stdout.writeByte('\n');
-    if (stats.busy > 0) {
-        try stdout.print("skipped {d} cache{s} in use\n", .{
-            stats.busy,
-            if (stats.busy == 1) "" else "s",
-        });
-    }
-    if (stats.store_files > 0) {
-        var size_buf: [32]u8 = undefined;
-        const size_text = try formatSize(&size_buf, stats.store_bytes);
-        try stdout.print("{s} {d} unreferenced store blob{s}, {s}\n", .{
-            if (opts.dry_run) "would prune" else "pruned",
-            stats.store_files,
-            if (stats.store_files == 1) "" else "s",
-            size_text,
-        });
-    }
-    return gcExitCode(stats.global);
+    try out.writeByte('\n');
+}
+
+fn writeStorePruneResult(out: *Io.Writer, dry_run: bool, stats: gc.Stats) !void {
+    if (stats.store_files == 0) return;
+    var size_buf: [32]u8 = undefined;
+    const size_text = try formatSize(&size_buf, stats.store_bytes);
+    try out.print("{s} {d} unreferenced store blob{s}, {s}\n", .{
+        if (dry_run) "would prune" else "pruned",
+        stats.store_files,
+        if (stats.store_files == 1) "" else "s",
+        size_text,
+    });
 }
 
 fn gcExitCode(global_stats: gc.GlobalStats) u8 {
@@ -515,26 +566,15 @@ fn writeGlobalResult(
             "global: reset outputs and tool layers, {s} of {s} apparent\n",
             .{ used_text, budget_text },
         ),
-        .busy => {
-            const reason = if (global_stats.reason.len > 0)
-                global_stats.reason
-            else
-                "a build is running";
-            if (global_stats.bytes == 0) {
-                try out.print("global: not collected: {s}\n", .{reason});
-            } else {
-                try out.print("global: {s} of {s} apparent, not collected: {s}\n", .{
-                    used_text,
-                    budget_text,
-                    reason,
-                });
-            }
-        },
-        .failed => {
-            const reason = if (global_stats.reason.len > 0)
-                global_stats.reason
+        .busy, .failed => {
+            const default_reason = if (global_stats.state == .busy)
+                "a build is running"
             else
                 "global collection failed";
+            const reason = if (global_stats.reason.len > 0)
+                global_stats.reason
+            else
+                default_reason;
             if (global_stats.bytes == 0) {
                 try out.print("global: not collected: {s}\n", .{reason});
             } else {
@@ -703,16 +743,42 @@ fn runStatus(ctx: Context, rest: []const []const u8, stdout: *Io.Writer, stderr:
     var store = try storeFor(ctx);
     try store.ensure();
     const now_ns = wrap.wallNs(ctx.io);
+    const snapshot = try collectStatus(ctx, &store, policy, now_ns);
 
+    try writeStatusSummary(ctx, stdout, policy, snapshot);
+    try writeSpaceSummary(ctx, &store, stdout, policy.global_max_size);
+    try ctx.palette.paint(stdout, .bold, "root:");
+    try stdout.print(" {s}\n", .{store.root});
+
+    if (snapshot.rows.len == 0) {
+        try stdout.writeAll("no managed caches\n");
+        return 0;
+    }
+    try writeStatusTable(stdout, ctx.palette, snapshot.rows);
+    return 0;
+}
+
+const StatusSnapshot = struct {
+    rows: []const StatusRow,
+    total: u64,
+    incomplete: bool,
+};
+
+fn collectStatus(
+    ctx: Context,
+    store: *Store,
+    policy: wrap.Policy,
+    now_ns: i64,
+) !StatusSnapshot {
     const keys = try store.listKeys(ctx.alloc);
-    var rows: std.ArrayList(StatusRow) = .empty;
+    var rows: ArrayList(StatusRow) = .empty;
     var total: u64 = 0;
-    var status_incomplete = false;
+    var incomplete = false;
     for (keys) |key| {
         const rec = store.readRecord(ctx.alloc, key);
         const cache = try store.cacheDir(ctx.alloc, key);
         const measured = measureStatusSize(ctx.alloc, ctx.io, cache);
-        if (!measured.complete) status_incomplete = true;
+        if (!measured.complete) incomplete = true;
         total +|= measured.bytes;
 
         var busy = true;
@@ -744,68 +810,69 @@ fn runStatus(ctx: Context, rest: []const []const u8, stdout: *Io.Writer, stderr:
             .state = state,
         });
     }
-    std.mem.sort(StatusRow, rows.items, {}, statusRowLessThan);
+    mem.sort(StatusRow, rows.items, {}, statusRowLessThan);
+    return .{ .rows = rows.items, .total = total, .incomplete = incomplete };
+}
 
+fn writeStatusSummary(
+    ctx: Context,
+    out: *Io.Writer,
+    policy: wrap.Policy,
+    snapshot: StatusSnapshot,
+) !void {
     var used_buf: [32]u8 = undefined;
-    const used_text = try formatSize(&used_buf, total);
-    try ctx.palette.paint(stdout, .bold, "worktrees:");
-    try stdout.print(" {d} cache{s}, {s} used", .{
-        keys.len,
-        if (keys.len == 1) "" else "s",
+    const used_text = try formatSize(&used_buf, snapshot.total);
+    try ctx.palette.paint(out, .bold, "worktrees:");
+    try out.print(" {d} cache{s}, {s} used", .{
+        snapshot.rows.len,
+        if (snapshot.rows.len == 1) "" else "s",
         used_text,
     });
     if (policy.max_size > 0) {
         var budget_buf: [32]u8 = undefined;
         const budget_text = try formatSize(&budget_buf, policy.max_size);
-        try stdout.print(" of {s} budget", .{budget_text});
+        try out.print(" of {s} budget", .{budget_text});
     } else {
-        try stdout.writeAll("; budget disabled");
+        try out.writeAll("; budget disabled");
     }
     if (policy.idle_days > 0) {
-        try stdout.print("; idle after {d}d", .{policy.idle_days});
+        try out.print("; idle after {d}d", .{policy.idle_days});
     } else {
-        try stdout.writeAll("; idle collection disabled");
+        try out.writeAll("; idle collection disabled");
     }
-    if (status_incomplete) try stdout.writeAll(" (incomplete)");
-    try stdout.writeByte('\n');
-    try writeSpaceSummary(ctx, &store, stdout, policy.global_max_size);
-    try ctx.palette.paint(stdout, .bold, "root:");
-    try stdout.print(" {s}\n", .{store.root});
+    if (snapshot.incomplete) try out.writeAll(" (incomplete)");
+    try out.writeByte('\n');
+}
 
-    if (rows.items.len == 0) {
-        try stdout.writeAll("no managed caches\n");
-        return 0;
-    }
-
+fn writeStatusTable(out: *Io.Writer, palette: term.Palette, rows: []const StatusRow) !void {
     var size_width: usize = 10;
     var age_width: usize = "last used".len;
     var state_width: usize = "state".len;
-    for (rows.items) |row| {
+    for (rows) |row| {
         size_width = @max(size_width, row.size_text.len);
         age_width = @max(age_width, row.age.len);
         state_width = @max(state_width, row.state.label().len);
     }
 
-    try stdout.writeByte('\n');
-    try writeRight(stdout, ctx.palette, .bold, "size", size_width);
-    try stdout.writeAll("  ");
-    try writeRight(stdout, ctx.palette, .bold, "last used", age_width);
-    try stdout.writeAll("  ");
-    try writeLeft(stdout, ctx.palette, .bold, "state", state_width);
-    try stdout.writeAll("  ");
-    try ctx.palette.paint(stdout, .bold, "checkout");
-    try stdout.writeByte('\n');
-    for (rows.items) |row| {
-        try writeRight(stdout, ctx.palette, .plain, row.size_text, size_width);
-        try stdout.writeAll("  ");
-        try writeRight(stdout, ctx.palette, .plain, row.age, age_width);
-        try stdout.writeAll("  ");
-        try writeLeft(stdout, ctx.palette, row.state.style(), row.state.label(), state_width);
-        try stdout.writeAll("  ");
-        try stdout.writeAll(row.checkout);
-        try stdout.writeByte('\n');
+    try out.writeByte('\n');
+    try writeRight(out, palette, .bold, "size", size_width);
+    try out.writeAll("  ");
+    try writeRight(out, palette, .bold, "last used", age_width);
+    try out.writeAll("  ");
+    try writeLeft(out, palette, .bold, "state", state_width);
+    try out.writeAll("  ");
+    try palette.paint(out, .bold, "checkout");
+    try out.writeByte('\n');
+    for (rows) |row| {
+        try writeRight(out, palette, .plain, row.size_text, size_width);
+        try out.writeAll("  ");
+        try writeRight(out, palette, .plain, row.age, age_width);
+        try out.writeAll("  ");
+        try writeLeft(out, palette, row.state.style(), row.state.label(), state_width);
+        try out.writeAll("  ");
+        try out.writeAll(row.checkout);
+        try out.writeByte('\n');
     }
-    return 0;
 }
 
 fn measureStatusSize(alloc: Allocator, io: Io, path: []const u8) tree.StatusSize {
@@ -813,9 +880,9 @@ fn measureStatusSize(alloc: Allocator, io: Io, path: []const u8) tree.StatusSize
 }
 
 fn statusRowLessThan(_: void, a: StatusRow, b: StatusRow) bool {
-    const order = std.mem.order(u8, a.checkout, b.checkout);
+    const order = mem.order(u8, a.checkout, b.checkout);
     if (order != .eq) return order == .lt;
-    return std.mem.order(u8, a.key, b.key) == .lt;
+    return mem.order(u8, a.key, b.key) == .lt;
 }
 
 fn pastIdle(now_ns: i64, last_used_ns: i64, idle_days: u32) bool {
@@ -974,7 +1041,7 @@ fn runSetup(ctx: Context, rest: []const []const u8, stdout: *Io.Writer, stderr: 
 }
 
 test "help prints usage and succeeds" {
-    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    var arena_state: ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const alloc = arena_state.allocator();
     const io = testing.io;
@@ -997,7 +1064,7 @@ test "help prints usage and succeeds" {
         out_writer.buffered(),
         "shed - manage Zig's local build caches",
     );
-    try testing.expect(std.mem.find(
+    try testing.expect(mem.find(
         u8,
         out_writer.buffered(),
         "Run `shed help <command>`",
@@ -1005,7 +1072,7 @@ test "help prints usage and succeeds" {
 }
 
 test "command help is specific to the command" {
-    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    var arena_state: ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const alloc = arena_state.allocator();
     const io = testing.io;
@@ -1025,12 +1092,12 @@ test "command help is specific to the command" {
     }, "shed", &.{ "gc", "--help" }, &out_writer, &err_writer);
     try testing.expectEqual(@as(u8, 0), code);
     try testing.expectStringStartsWith(out_writer.buffered(), "Usage: shed gc [options]");
-    try testing.expect(std.mem.find(u8, out_writer.buffered(), "--global-max-size") != null);
-    try testing.expect(std.mem.find(u8, out_writer.buffered(), "Options for dedupe") == null);
+    try testing.expect(mem.find(u8, out_writer.buffered(), "--global-max-size") != null);
+    try testing.expect(mem.find(u8, out_writer.buffered(), "Options for dedupe") == null);
 }
 
 test "help status prints status help" {
-    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    var arena_state: ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const alloc = arena_state.allocator();
     const io = testing.io;
@@ -1050,11 +1117,11 @@ test "help status prints status help" {
     }, "shed", &.{ "help", "status" }, &out_writer, &err_writer);
     try testing.expectEqual(@as(u8, 0), code);
     try testing.expectStringStartsWith(out_writer.buffered(), "Usage: shed status");
-    try testing.expect(std.mem.find(u8, out_writer.buffered(), "idle") != null);
+    try testing.expect(mem.find(u8, out_writer.buffered(), "idle") != null);
 }
 
 test "unknown command fails" {
-    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    var arena_state: ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const alloc = arena_state.allocator();
     const io = testing.io;
@@ -1074,7 +1141,7 @@ test "unknown command fails" {
     }, "shed", &.{"bogus"}, &out_writer, &err_writer);
     try testing.expectEqual(@as(u8, 1), code);
     try testing.expectStringStartsWith(err_writer.buffered(), "shed: unknown command 'bogus'");
-    try testing.expect(std.mem.find(
+    try testing.expect(mem.find(
         u8,
         err_writer.buffered(),
         "Run 'shed help' for commands.",
@@ -1082,7 +1149,7 @@ test "unknown command fails" {
 }
 
 test "gc errors quote the option and point at gc help" {
-    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    var arena_state: ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const alloc = arena_state.allocator();
     const io = testing.io;
@@ -1105,7 +1172,7 @@ test "gc errors quote the option and point at gc help" {
         err_writer.buffered(),
         "shed gc: unknown option '--bogus'\n",
     );
-    try testing.expect(std.mem.find(
+    try testing.expect(mem.find(
         u8,
         err_writer.buffered(),
         "Run 'shed gc --help' for options.",
@@ -1128,7 +1195,7 @@ test "gc errors quote the option and point at gc help" {
 }
 
 test "gc --dry-run reports a gone checkout" {
-    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    var arena_state: ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const alloc = arena_state.allocator();
     const io = testing.io;
@@ -1166,22 +1233,22 @@ test "gc --dry-run reports a gone checkout" {
     }, "shed", &.{ "gc", "--dry-run" }, &out_writer, &err_writer);
     try testing.expectEqual(@as(u8, 0), code);
     try testing.expectStringStartsWith(out_writer.buffered(), "would remove");
-    try testing.expect(std.mem.find(
+    try testing.expect(mem.find(
         u8,
         out_writer.buffered(),
         "apparent of 20 GiB budget\n",
     ) != null);
-    try testing.expect(std.mem.find(
+    try testing.expect(mem.find(
         u8,
         out_writer.buffered(),
         "global budget:",
     ) == null);
-    try testing.expect(std.mem.find(u8, out_writer.buffered(), "global: ") == null);
+    try testing.expect(mem.find(u8, out_writer.buffered(), "global: ") == null);
     try testing.expect(tree.exists(io, try store.entryDir(alloc, key)));
 }
 
 test "status lists managed caches and apparent layer bytes" {
-    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    var arena_state: ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const alloc = arena_state.allocator();
     const io = testing.io;
@@ -1219,20 +1286,20 @@ test "status lists managed caches and apparent layer bytes" {
         out_writer.buffered(),
         "worktrees: 0 caches, 0 B used of 20 GiB budget; idle after 14d\n",
     );
-    try testing.expect(std.mem.find(
+    try testing.expect(mem.find(
         u8,
         out_writer.buffered(),
         "global apparent: shared 7 B, tools 5 B, runs 6 B\n",
     ) != null);
-    try testing.expect(std.mem.find(u8, out_writer.buffered(), "global: ") == null);
-    try testing.expect(std.mem.find(
+    try testing.expect(mem.find(u8, out_writer.buffered(), "global: ") == null);
+    try testing.expect(mem.find(
         u8,
         out_writer.buffered(),
         "store apparent: 8 B\n",
     ) != null);
-    try testing.expect(std.mem.find(u8, out_writer.buffered(), "root: ") != null);
-    try testing.expect(std.mem.find(u8, out_writer.buffered(), store_root) != null);
-    try testing.expect(std.mem.find(u8, out_writer.buffered(), "no managed caches") != null);
+    try testing.expect(mem.find(u8, out_writer.buffered(), "root: ") != null);
+    try testing.expect(mem.find(u8, out_writer.buffered(), store_root) != null);
+    try testing.expect(mem.find(u8, out_writer.buffered(), "no managed caches") != null);
 
     const trash_dir = try Io.Dir.path.join(alloc, &.{ p.root, ".trash" });
     try writeTestFile(alloc, io, trash_dir, "leftover", "ab");
@@ -1247,12 +1314,12 @@ test "status lists managed caches and apparent layer bytes" {
         .self_exe = null,
     }, "shed", &.{"status"}, &budget_writer, &err_writer);
     try testing.expectEqual(@as(u8, 0), budget_code);
-    try testing.expect(std.mem.find(
+    try testing.expect(mem.find(
         u8,
         budget_writer.buffered(),
         "global apparent: shared 7 B, tools 5 B, runs 6 B, trash 2 B\n",
     ) != null);
-    try testing.expect(std.mem.find(
+    try testing.expect(mem.find(
         u8,
         budget_writer.buffered(),
         "global: 8 B of 1 GiB apparent\n",
@@ -1260,7 +1327,7 @@ test "status lists managed caches and apparent layer bytes" {
 }
 
 test "status reports unreadable global layers incomplete" {
-    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    var arena_state: ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const alloc = arena_state.allocator();
     const io = testing.io;
@@ -1295,16 +1362,16 @@ test "status reports unreadable global layers incomplete" {
     }, "shed", &.{"status"}, &out_writer, &err_writer);
     try testing.expectEqual(@as(u8, 0), code);
     try testing.expectEqualStrings("", err_writer.buffered());
-    try testing.expect(std.mem.find(
+    try testing.expect(mem.find(
         u8,
         out_writer.buffered(),
         "global apparent: shared 0 B, tools 0 B, runs 6 B (incomplete)\n",
     ) != null);
-    try testing.expect(std.mem.find(u8, out_writer.buffered(), "root: ") != null);
+    try testing.expect(mem.find(u8, out_writer.buffered(), "root: ") != null);
 }
 
 test "status puts state before checkout and distinguishes idle from in use" {
-    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    var arena_state: ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const alloc = arena_state.allocator();
     const io = testing.io;
@@ -1385,19 +1452,19 @@ test "status puts state before checkout and distinguishes idle from in use" {
         rendered,
         "worktrees: 5 caches,",
     );
-    try testing.expect(std.mem.find(u8, rendered, "of 1 GiB budget; idle after 14d\n") != null);
-    const header_pos = std.mem.find(u8, rendered, "      size  last used  state") orelse
+    try testing.expect(mem.find(u8, rendered, "of 1 GiB budget; idle after 14d\n") != null);
+    const header_pos = mem.find(u8, rendered, "      size  last used  state") orelse
         return error.TestUnexpectedResult;
-    try testing.expect(std.mem.find(u8, rendered[header_pos..], "checkout") != null);
-    try testing.expect(std.mem.find(u8, rendered, "  live       ") != null);
-    try testing.expect(std.mem.find(u8, rendered, "  idle       ") != null);
-    try testing.expect(std.mem.find(u8, rendered, "  in use     ") != null);
-    try testing.expect(std.mem.find(u8, rendered, "  gone       ") != null);
-    try testing.expect(std.mem.find(u8, rendered, "  no record  ") != null);
-    try testing.expect(std.mem.find(u8, rendered, live) != null);
-    try testing.expect(std.mem.find(u8, rendered, idle) != null);
-    try testing.expect(std.mem.find(u8, rendered, busy) != null);
-    try testing.expect(std.mem.find(u8, rendered, "\x1b[") == null);
+    try testing.expect(mem.find(u8, rendered[header_pos..], "checkout") != null);
+    try testing.expect(mem.find(u8, rendered, "  live       ") != null);
+    try testing.expect(mem.find(u8, rendered, "  idle       ") != null);
+    try testing.expect(mem.find(u8, rendered, "  in use     ") != null);
+    try testing.expect(mem.find(u8, rendered, "  gone       ") != null);
+    try testing.expect(mem.find(u8, rendered, "  no record  ") != null);
+    try testing.expect(mem.find(u8, rendered, live) != null);
+    try testing.expect(mem.find(u8, rendered, idle) != null);
+    try testing.expect(mem.find(u8, rendered, busy) != null);
+    try testing.expect(mem.find(u8, rendered, "\x1b[") == null);
 
     var tty_buf: [8192]u8 = undefined;
     var tty_writer: Io.Writer = .fixed(&tty_buf);
@@ -1412,8 +1479,8 @@ test "status puts state before checkout and distinguishes idle from in use" {
         .palette = .{ .enabled = true },
     }, "shed", &.{"status"}, &tty_writer, &tty_err_writer);
     try testing.expectEqual(@as(u8, 0), tty_code);
-    try testing.expect(std.mem.find(u8, tty_writer.buffered(), "\x1b[1m") != null);
-    try testing.expect(std.mem.find(u8, tty_writer.buffered(), "\x1b[") != null);
+    try testing.expect(mem.find(u8, tty_writer.buffered(), "\x1b[1m") != null);
+    try testing.expect(mem.find(u8, tty_writer.buffered(), "\x1b[") != null);
 }
 
 test "global result lines report aggregate state and reason" {

@@ -6,10 +6,16 @@
 //! lease is released when Zig exits.
 
 const std = @import("std");
-const ascii = std.ascii;
+const ArrayList = std.ArrayList;
+const fmt = std.fmt;
+const ArenaAllocator = std.heap.ArenaAllocator;
+const page_allocator = std.heap.page_allocator;
 const Io = std.Io;
-const Allocator = std.mem.Allocator;
-const EnvironMap = std.process.Environ.Map;
+const math = std.math;
+const mem = std.mem;
+const Allocator = mem.Allocator;
+const process = std.process;
+const EnvironMap = process.Environ.Map;
 const testing = std.testing;
 const builtin = @import("builtin");
 
@@ -65,7 +71,7 @@ pub fn run(req: Request) !u8 {
     if (shouldPassThrough(req.env, req.args)) {
         return spawnZig(alloc, io, zig, req.args, req.cwd, req.env, req.out);
     }
-    if (req.args.len > 0 and std.mem.eql(u8, req.args[0], "env")) {
+    if (req.args.len > 0 and mem.eql(u8, req.args[0], "env")) {
         return runEnv(req, zig);
     }
 
@@ -109,7 +115,7 @@ pub fn run(req: Request) !u8 {
 
     if (incremental and !rec.incremental) {
         unshareHardlinks(alloc, io, cache_dir) catch |err| {
-            std.log.debug("unshare before incremental build failed: {t}", .{err});
+            log.debug("unshare before incremental build failed: {t}", .{err});
         };
         rec.incremental = true;
     }
@@ -190,18 +196,18 @@ fn runEnv(req: Request, zig: []const u8) !u8 {
 
 fn shouldPassThrough(env: *const EnvironMap, args: []const []const u8) bool {
     if (env.get("SHED_DISABLE")) |value| {
-        if (std.mem.eql(u8, value, "1") or std.mem.eql(u8, value, "true")) return true;
+        if (mem.eql(u8, value, "1") or mem.eql(u8, value, "true")) return true;
     }
     if (env.get("SHED_ACTIVE")) |value| {
-        if (std.mem.eql(u8, value, "1")) return true;
+        if (mem.eql(u8, value, "1")) return true;
     }
     for (args) |arg| {
-        if (std.mem.eql(u8, arg, "--cache-dir") or
-            std.mem.startsWith(u8, arg, "--cache-dir=")) return true;
+        if (mem.eql(u8, arg, "--cache-dir") or
+            mem.startsWith(u8, arg, "--cache-dir=")) return true;
     }
     if (args.len == 0) return true;
-    if (std.mem.eql(u8, args[0], "--help") or std.mem.eql(u8, args[0], "-h") or
-        std.mem.eql(u8, args[0], "--version") or std.mem.eql(u8, args[0], "-v"))
+    if (mem.eql(u8, args[0], "--help") or mem.eql(u8, args[0], "-h") or
+        mem.eql(u8, args[0], "--version") or mem.eql(u8, args[0], "-v"))
         return true;
     for (args) |arg| {
         if (arg.len == 0 or arg[0] == '-') continue;
@@ -215,15 +221,15 @@ fn isCachelessCommand(command: []const u8) bool {
         "version", "targets", "fmt", "ast-check", "fetch", "libc", "help", "reduce",
     };
     for (cacheless) |name| {
-        if (std.mem.eql(u8, command, name)) return true;
+        if (mem.eql(u8, command, name)) return true;
     }
     return false;
 }
 
 fn argRequestsIncremental(args: []const []const u8) bool {
     for (args) |arg| {
-        if (std.mem.eql(u8, arg, "-fincremental") or
-            std.mem.eql(u8, arg, "--incremental")) return true;
+        if (mem.eql(u8, arg, "-fincremental") or
+            mem.eql(u8, arg, "--incremental")) return true;
     }
     return false;
 }
@@ -249,7 +255,7 @@ pub fn resolveZig(
         null;
     const exe_name: []const u8 = if (builtin.os.tag == .windows) "zig.exe" else "zig";
 
-    var it = std.mem.splitScalar(u8, path_var, if (builtin.os.tag == .windows) ';' else ':');
+    var it = mem.splitScalar(u8, path_var, if (builtin.os.tag == .windows) ';' else ':');
     while (it.next()) |dir| {
         if (dir.len == 0) continue;
         const base = if (Io.Dir.path.isAbsolute(dir))
@@ -267,7 +273,7 @@ pub fn resolveZig(
                 candidate,
                 alloc,
             ) catch continue;
-            if (std.mem.eql(u8, candidate_real, self_path)) continue;
+            if (mem.eql(u8, candidate_real, self_path)) continue;
         }
         return candidate;
     }
@@ -289,7 +295,7 @@ pub fn checkoutRoot(
             return Io.Dir.cwd().realPathFileAlloc(io, dir, alloc) catch dir;
         }
         const parent = Io.Dir.path.dirname(dir) orelse return canonicalDir(alloc, io, cwd);
-        if (std.mem.eql(u8, parent, dir)) return canonicalDir(alloc, io, cwd);
+        if (mem.eql(u8, parent, dir)) return canonicalDir(alloc, io, cwd);
         dir = parent;
     }
 }
@@ -303,12 +309,12 @@ fn buildFileRoot(alloc: Allocator, io: Io, cwd: []const u8, args: []const []cons
     var found: ?[]const u8 = null;
     while (i < args.len) : (i += 1) {
         const arg = args[i];
-        if (std.mem.eql(u8, arg, "--build-file")) {
+        if (mem.eql(u8, arg, "--build-file")) {
             if (i + 1 < args.len) {
                 found = args[i + 1];
                 break;
             }
-        } else if (std.mem.startsWith(u8, arg, "--build-file=")) {
+        } else if (mem.startsWith(u8, arg, "--build-file=")) {
             found = arg["--build-file=".len..];
             break;
         }
@@ -337,7 +343,7 @@ fn spawnZig(
     env: *const EnvironMap,
     out: *Io.Writer,
 ) !u8 {
-    var argv: std.ArrayList([]const u8) = .empty;
+    var argv: ArrayList([]const u8) = .empty;
     try argv.append(alloc, zig);
     try argv.appendSlice(alloc, args);
 
@@ -346,7 +352,7 @@ fn spawnZig(
     // inherited descriptor, so the output keeps its order.
     out.flush() catch |err| log.debug("diagnostic flush failed: {t}", .{err});
 
-    var child = try std.process.spawn(io, .{
+    var child = try process.spawn(io, .{
         .argv = argv.items,
         .cwd = .{ .path = cwd },
         .environ_map = env,
@@ -366,7 +372,7 @@ fn spawnZig(
 pub fn policyFromEnv(env: *const EnvironMap, out: *Io.Writer) Policy {
     var policy: Policy = .{};
     if (env.get("SHED_NO_GC")) |value| {
-        if (std.mem.eql(u8, value, "1") or std.mem.eql(u8, value, "true")) policy.auto_gc = false;
+        if (mem.eql(u8, value, "1") or mem.eql(u8, value, "true")) policy.auto_gc = false;
     }
     if (env.get("SHED_IDLE_DAYS")) |value| {
         if (stdx.fmt.atoi(u32, value)) |days| {
@@ -392,7 +398,7 @@ pub fn policyFromEnv(env: *const EnvironMap, out: *Io.Writer) Policy {
     if (env.get("SHED_GC_INTERVAL")) |value| {
         if (stdx.time.Duration.parse(value)) |duration| {
             const nanos: i96 = duration.toStd().nanoseconds;
-            if (nanos >= 0 and nanos <= std.math.maxInt(i64)) {
+            if (nanos >= 0 and nanos <= math.maxInt(i64)) {
                 policy.sweep_interval_ns = @intCast(nanos);
             } else {
                 warn(out, "shed: ignoring SHED_GC_INTERVAL={s}\n", value);
@@ -448,7 +454,7 @@ fn writeGlobalResetNotice(out: *Io.Writer, used: u64, budget: u64) void {
 
 fn repoId(alloc: Allocator, io: Io, root: []const u8) ?[]const u8 {
     if (!hasGitDir(alloc, io, root)) return null;
-    const result = std.process.run(alloc, io, .{
+    const result = process.run(alloc, io, .{
         .argv = &.{ "git", "-C", root, "rev-parse", "--path-format=absolute", "--git-common-dir" },
         .stdout_limit = .limited(4096),
         .stderr_limit = .limited(1024),
@@ -457,7 +463,7 @@ fn repoId(alloc: Allocator, io: Io, root: []const u8) ?[]const u8 {
         .exited => |code| if (code != 0) return null,
         else => return null,
     }
-    const trimmed = std.mem.trim(u8, result.stdout, " \t\r\n");
+    const trimmed = mem.trim(u8, result.stdout, " \t\r\n");
     if (trimmed.len == 0) return null;
     if (Io.Dir.path.isAbsolute(trimmed)) return alloc.dupe(u8, trimmed) catch null;
     return Io.Dir.path.resolveAlloc(alloc, &.{ root, trimmed }) catch null;
@@ -469,7 +475,7 @@ fn hasGitDir(alloc: Allocator, io: Io, root: []const u8) bool {
         const candidate = Io.Dir.path.join(alloc, &.{ dir, ".git" }) catch return false;
         if (tree.exists(io, candidate)) return true;
         const parent = Io.Dir.path.dirname(dir) orelse return false;
-        if (std.mem.eql(u8, parent, dir)) return false;
+        if (mem.eql(u8, parent, dir)) return false;
         dir = parent;
     }
 }
@@ -498,7 +504,7 @@ fn unshareHardlinks(alloc: Allocator, io: Io, cache_dir: []const u8) !void {
         io.random(&random);
         const temp_name = try alloc.print("{s}.shed-unshare-{s}", .{
             base,
-            std.fmt.bytesToHex(random, .lower),
+            fmt.bytesToHex(random, .lower),
         });
         const temp_path = try Io.Dir.path.join(alloc, &.{ parent, temp_name });
         Io.Dir.copyFile(Io.Dir.cwd(), path, Io.Dir.cwd(), temp_path, io, .{
@@ -522,12 +528,12 @@ fn testEnv(alloc: Allocator) !EnvironMap {
 }
 
 fn writeFakeZig(io: Io, path: []const u8, exit_code: u8) !void {
-    const script = try std.heap.page_allocator.print("#!/bin/sh\n" ++
+    const script = try page_allocator.print("#!/bin/sh\n" ++
         "printf 'local=%s\\n' \"${{ZIG_LOCAL_CACHE_DIR}}\" > \"$FAKE_ZIG_LOG\"\n" ++
         "printf 'active=%s\\n' \"${{SHED_ACTIVE}}\" >> \"$FAKE_ZIG_LOG\"\n" ++
         "printf 'args=%s\\n' \"$*\" >> \"$FAKE_ZIG_LOG\"\n" ++
         "exit {d}\n", .{exit_code});
-    defer std.heap.page_allocator.free(script);
+    defer page_allocator.free(script);
     try Io.Dir.cwd().writeFile(io, .{
         .sub_path = path,
         .data = script,
@@ -549,7 +555,7 @@ fn readLog(alloc: Allocator, io: Io, path: []const u8) ![]u8 {
 
 test "wrap runs the real zig with a managed local cache and lease" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
-    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    var arena_state: ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const alloc = arena_state.allocator();
     const io = testing.io;
@@ -586,9 +592,9 @@ test "wrap runs the real zig with a managed local cache and lease" {
     var store: Store = .init(alloc, io, store_root);
     const cache = try store.cacheDir(alloc, key);
     const expected_local = try alloc.print("local={s}\n", .{cache});
-    try testing.expect(std.mem.find(u8, zig_log, expected_local) != null);
-    try testing.expect(std.mem.find(u8, zig_log, "active=1\n") != null);
-    try testing.expect(std.mem.find(u8, zig_log, "args=build --summary all\n") != null);
+    try testing.expect(mem.find(u8, zig_log, expected_local) != null);
+    try testing.expect(mem.find(u8, zig_log, "active=1\n") != null);
+    try testing.expect(mem.find(u8, zig_log, "args=build --summary all\n") != null);
 
     const rec = store.readRecord(alloc, key) orelse return error.TestUnexpectedResult;
     try testing.expectEqualStrings(project, rec.checkout);
@@ -598,7 +604,7 @@ test "wrap runs the real zig with a managed local cache and lease" {
 
 test "wrap seeds a new checkout cache with tmp" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
-    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    var arena_state: ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const alloc = arena_state.allocator();
     const io = testing.io;
@@ -668,7 +674,7 @@ test "wrap seeds a new checkout cache with tmp" {
 
 test "wrap repairs an existing cache that lacks tmp" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
-    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    var arena_state: ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const alloc = arena_state.allocator();
     const io = testing.io;
@@ -719,7 +725,7 @@ test "wrap repairs an existing cache that lacks tmp" {
 
 test "wrap passes through when --cache-dir is given" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
-    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    var arena_state: ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const alloc = arena_state.allocator();
     const io = testing.io;
@@ -752,17 +758,17 @@ test "wrap passes through when --cache-dir is given" {
     try testing.expectEqual(@as(u8, 0), code);
 
     const zig_log = try readLog(alloc, io, log_path);
-    try testing.expect(std.mem.find(u8, zig_log, "local=/parent/cache\n") != null);
-    try testing.expect(std.mem.find(u8, zig_log, "active=\n") != null);
+    try testing.expect(mem.find(u8, zig_log, "local=/parent/cache\n") != null);
+    try testing.expect(mem.find(u8, zig_log, "active=\n") != null);
     try testing.expect(
-        std.mem.find(u8, zig_log, "args=build --cache-dir /tmp/elsewhere\n") != null,
+        mem.find(u8, zig_log, "args=build --cache-dir /tmp/elsewhere\n") != null,
     );
     try testing.expect(!tree.exists(io, store_root));
 }
 
 test "wrap passes through zig --help unchanged" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
-    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    var arena_state: ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const alloc = arena_state.allocator();
     const io = testing.io;
@@ -795,15 +801,15 @@ test "wrap passes through zig --help unchanged" {
     try testing.expectEqual(@as(u8, 0), code);
 
     const zig_log = try readLog(alloc, io, log_path);
-    try testing.expect(std.mem.find(u8, zig_log, "local=/parent/cache\n") != null);
-    try testing.expect(std.mem.find(u8, zig_log, "active=\n") != null);
-    try testing.expect(std.mem.find(u8, zig_log, "args=--help\n") != null);
+    try testing.expect(mem.find(u8, zig_log, "local=/parent/cache\n") != null);
+    try testing.expect(mem.find(u8, zig_log, "active=\n") != null);
+    try testing.expect(mem.find(u8, zig_log, "args=--help\n") != null);
     try testing.expect(!tree.exists(io, store_root));
 }
 
 test "wrap runs zig init instead of passing through" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
-    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    var arena_state: ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const alloc = arena_state.allocator();
     const io = testing.io;
@@ -835,17 +841,17 @@ test "wrap runs zig init instead of passing through" {
     });
     try testing.expectEqual(@as(u8, 0), code);
     const zig_log = try readLog(alloc, io, log_path);
-    try testing.expect(std.mem.find(u8, zig_log, "active=1\n") != null);
+    try testing.expect(mem.find(u8, zig_log, "active=1\n") != null);
     const key = try Store.keyFor(alloc, project);
     var store: Store = .init(alloc, io, store_root);
     const cache = try store.cacheDir(alloc, key);
     const expected = try alloc.print("local={s}\n", .{cache});
-    try testing.expect(std.mem.find(u8, zig_log, expected) != null);
+    try testing.expect(mem.find(u8, zig_log, expected) != null);
 }
 
 test "wrap leaves an explicit global cache alone" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
-    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    var arena_state: ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const alloc = arena_state.allocator();
     const io = testing.io;
@@ -886,7 +892,7 @@ test "wrap leaves an explicit global cache alone" {
 
 test "wrap runs env without taking a checkout lease" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
-    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    var arena_state: ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const alloc = arena_state.allocator();
     const io = testing.io;
@@ -918,14 +924,14 @@ test "wrap runs env without taking a checkout lease" {
     });
     try testing.expectEqual(@as(u8, 0), code);
     const zig_log = try readLog(alloc, io, log_path);
-    try testing.expect(std.mem.find(u8, zig_log, "local=/parent/cache\n") != null);
-    try testing.expect(std.mem.find(u8, zig_log, "args=env\n") != null);
+    try testing.expect(mem.find(u8, zig_log, "local=/parent/cache\n") != null);
+    try testing.expect(mem.find(u8, zig_log, "args=env\n") != null);
     try testing.expect(!tree.exists(io, store_root));
 }
 
 test "wrap returns the child exit code" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
-    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    var arena_state: ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const alloc = arena_state.allocator();
     const io = testing.io;
@@ -959,7 +965,7 @@ test "wrap returns the child exit code" {
 
 test "wrap auto-collects once when the sweep is due" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
-    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    var arena_state: ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const alloc = arena_state.allocator();
     const io = testing.io;
@@ -1010,7 +1016,7 @@ test "wrap auto-collects once when the sweep is due" {
 
 test "wrap unshares hardlinked outputs before an incremental build" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
-    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    var arena_state: ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const alloc = arena_state.allocator();
     const io = testing.io;
@@ -1083,7 +1089,7 @@ test "global reset notice is one stderr line" {
 }
 
 test "policy reads the environment" {
-    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    var arena_state: ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const alloc = arena_state.allocator();
     var env: EnvironMap = .init(alloc);
@@ -1104,7 +1110,7 @@ test "policy reads the environment" {
 }
 
 test "policy ignores a bad value and keeps the rest" {
-    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    var arena_state: ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const alloc = arena_state.allocator();
     var env: EnvironMap = .init(alloc);
@@ -1117,7 +1123,7 @@ test "policy ignores a bad value and keeps the rest" {
     try testing.expectEqual(Store.default_idle_days, policy.idle_days);
     try testing.expectEqual(@as(u64, 2 * 1024 * 1024 * 1024), policy.max_size);
     try testing.expectStringStartsWith(out.buffered(), "shed: ignoring SHED_IDLE_DAYS=nope");
-    try testing.expect(std.mem.find(
+    try testing.expect(mem.find(
         u8,
         out.buffered(),
         "shed: ignoring SHED_GLOBAL_MAX_SIZE=nope",

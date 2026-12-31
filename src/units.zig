@@ -5,8 +5,10 @@
 
 const std = @import("std");
 const ascii = std.ascii;
-const assert = std.debug.assert;
 const Io = std.Io;
+const math = std.math;
+const mem = std.mem;
+const stringToEnum = std.meta.stringToEnum;
 const testing = std.testing;
 
 const stdx = @import("stdx");
@@ -15,7 +17,7 @@ pub const ParseSizeError = error{ InvalidSize, Overflow };
 
 /// Parse a size such as `512M` or `20GiB`. Suffixes are powers of 1024.
 pub fn parseSize(text: []const u8) ParseSizeError!u64 {
-    const trimmed = std.mem.trim(u8, text, " \t");
+    const trimmed = mem.trim(u8, text, " \t");
     if (trimmed.len == 0) return error.InvalidSize;
 
     var split = trimmed.len;
@@ -30,35 +32,24 @@ pub fn parseSize(text: []const u8) ParseSizeError!u64 {
     };
     const shift: u6 = suffixShift(suffix) orelse return error.InvalidSize;
     const factor: u64 = @as(u64, 1) << shift;
-    return std.math.mul(u64, number, factor) catch error.Overflow;
+    return math.mul(u64, number, factor) catch error.Overflow;
 }
+
+const Suffix = enum { b, k, kb, kib, m, mb, mib, g, gb, gib, t, tb, tib };
 
 fn suffixShift(suffix: []const u8) ?u6 {
     if (suffix.len == 0) return 0;
     var lower_buf: [4]u8 = undefined;
     if (suffix.len > lower_buf.len) return null;
     for (suffix, 0..) |byte, i| lower_buf[i] = ascii.toLower(byte);
-    const lower = lower_buf[0..suffix.len];
-    if (std.mem.eql(u8, lower, "b")) return 0;
-    const unit: u6 = if (std.mem.eql(u8, lower, "k") or
-        std.mem.eql(u8, lower, "kb") or
-        std.mem.eql(u8, lower, "kib"))
-        10
-    else if (std.mem.eql(u8, lower, "m") or
-        std.mem.eql(u8, lower, "mb") or
-        std.mem.eql(u8, lower, "mib"))
-        20
-    else if (std.mem.eql(u8, lower, "g") or
-        std.mem.eql(u8, lower, "gb") or
-        std.mem.eql(u8, lower, "gib"))
-        30
-    else if (std.mem.eql(u8, lower, "t") or
-        std.mem.eql(u8, lower, "tb") or
-        std.mem.eql(u8, lower, "tib"))
-        40
-    else
-        return null;
-    return unit;
+    const unit = stringToEnum(Suffix, lower_buf[0..suffix.len]) orelse return null;
+    return switch (unit) {
+        .b => 0,
+        .k, .kb, .kib => 10,
+        .m, .mb, .mib => 20,
+        .g, .gb, .gib => 30,
+        .t, .tb, .tib => 40,
+    };
 }
 
 /// Write `bytes` with binary units: `512 B`, `1.3 GiB`, `145 GiB`.

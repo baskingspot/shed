@@ -1,8 +1,10 @@
 //! Small filesystem walks shared by collection, seeding, and deduplication.
 
 const std = @import("std");
+const ArenaAllocator = std.heap.ArenaAllocator;
 const Io = std.Io;
-const Allocator = std.mem.Allocator;
+const mem = std.mem;
+const Allocator = mem.Allocator;
 const testing = std.testing;
 
 /// Whether `path` names anything at all. Errors other than absence read as
@@ -95,7 +97,7 @@ pub fn statusSize(alloc: Allocator, io: Io, path: []const u8) !StatusSize {
 }
 
 test "size sums files and ignores a missing tree" {
-    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    var arena_state: ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const alloc = arena_state.allocator();
     const io = testing.io;
@@ -121,7 +123,7 @@ test "size sums files and ignores a missing tree" {
 }
 
 test "statusSize marks an unreadable child incomplete and keeps walking" {
-    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    var arena_state: ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const alloc = arena_state.allocator();
     const io = testing.io;

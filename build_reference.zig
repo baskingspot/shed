@@ -1,15 +1,17 @@
 const std = @import("std");
 const Io = std.Io;
+const print = std.debug.print;
+const process = std.process;
 
 // Writes docs/content/reference.md from shed's command help. The generated
 // page keeps the site's command reference level with the program.
 
-pub fn main(init: std.process.Init) !void {
+pub fn main(init: process.Init) !void {
     const gpa = init.gpa;
     const args = try init.minimal.args.toSlice(init.arena.allocator());
 
     if (args.len < 4 or args.len % 2 != 0) {
-        std.debug.print("Usage: {s} <name> <help-file>... <output-file>\n", .{args[0]});
+        print("Usage: {s} <name> <help-file>... <output-file>\n", .{args[0]});
         return error.InvalidArgs;
     }
 

@@ -46,10 +46,16 @@
 
 const std = @import("std");
 const ascii = std.ascii;
+const Blake3 = std.crypto.hash.Blake3;
+const fmt = std.fmt;
+const ArenaAllocator = std.heap.ArenaAllocator;
 const Io = std.Io;
-const Allocator = std.mem.Allocator;
+const mem = std.mem;
+const Allocator = mem.Allocator;
 const linux = std.os.linux;
-const EnvironMap = std.process.Environ.Map;
+const process = std.process;
+const Child = process.Child;
+const EnvironMap = process.Environ.Map;
 const testing = std.testing;
 const builtin = @import("builtin");
 
@@ -135,8 +141,8 @@ pub fn viewDir(alloc: Allocator, store: *const Store) ![]const u8 {
 pub fn toolId(alloc: Allocator, io: Io, zig_exe: []const u8) ![]const u8 {
     const real = Io.Dir.cwd().realPathFileAlloc(io, zig_exe, alloc) catch zig_exe;
     var digest: [32]u8 = undefined;
-    std.crypto.hash.Blake3.hash(real, &digest, .{});
-    const hex = std.fmt.bytesToHex(digest, .lower);
+    Blake3.hash(real, &digest, .{});
+    const hex = fmt.bytesToHex(digest, .lower);
     return alloc.dupe(u8, &hex);
 }
 
@@ -151,7 +157,7 @@ pub fn overlayEnabled(
     if (builtin.os.tag != .linux) return false;
     if (env.get("SHED_GLOBAL_CACHE")) |value| {
         if (ascii.eqlIgnoreCase(value, "off") or
-            std.mem.eql(u8, value, "0") or
+            mem.eql(u8, value, "0") or
             ascii.eqlIgnoreCase(value, "false") or
             ascii.eqlIgnoreCase(value, "no")) return false;
     }
@@ -187,9 +193,9 @@ fn makeAbsolute(alloc: Allocator, cwd: []const u8, path: []const u8) ![]const u8
 }
 
 fn pathUnder(path: []const u8, base: []const u8) bool {
-    if (std.mem.eql(u8, path, base)) return true;
+    if (mem.eql(u8, path, base)) return true;
     if (path.len <= base.len) return false;
-    return std.mem.startsWith(u8, path, base) and path[base.len] == '/';
+    return mem.startsWith(u8, path, base) and path[base.len] == '/';
 }
 
 pub const Run = struct {
@@ -297,7 +303,7 @@ const PublishedRun = struct {
 fn publishRun(alloc: Allocator, io: Io, p: Paths) !PublishedRun {
     var random: [16]u8 = undefined;
     io.random(&random);
-    const run_name = try alloc.dupe(u8, &std.fmt.bytesToHex(random, .lower));
+    const run_name = try alloc.dupe(u8, &fmt.bytesToHex(random, .lower));
     const temp_name = try alloc.print("{s}{s}", .{ run_temp_prefix, run_name });
     const temp_dir = try Io.Dir.path.join(alloc, &.{ p.runs, temp_name });
     const run_dir = try Io.Dir.path.join(alloc, &.{ p.runs, run_name });
@@ -626,14 +632,14 @@ fn promoteManifests(
     while (try it.next(io)) |entry| {
         if (entry.kind != .file) continue;
         if (entry.name.len == 0 or entry.name[0] == '.') continue;
-        if (std.mem.eql(u8, entry.name, "timestamp")) continue;
+        if (mem.eql(u8, entry.name, "timestamp")) continue;
         const src = try Io.Dir.path.join(alloc, &.{ upper_h, entry.name });
         const dest = try Io.Dir.path.join(alloc, &.{ target_h, entry.name });
         if (filesEqual(alloc, io, src, dest)) continue;
         const stat = dir.statFile(io, entry.name, .{}) catch continue;
         var random: [8]u8 = undefined;
         io.random(&random);
-        const suffix = std.fmt.bytesToHex(random, .lower);
+        const suffix = fmt.bytesToHex(random, .lower);
         const tmp_name = try alloc.print(".tmp-{s}-{s}", .{ suffix, entry.name });
         const tmp = try Io.Dir.path.join(alloc, &.{ target_h, tmp_name });
         copyFile(io, src, tmp, permissionBits(stat.permissions), .{}) catch |err| {
@@ -685,7 +691,7 @@ fn promoteEntries(
         const src = try Io.Dir.path.join(alloc, &.{ upper_dir, entry.name });
         var random: [8]u8 = undefined;
         io.random(&random);
-        const suffix = std.fmt.bytesToHex(random, .lower);
+        const suffix = fmt.bytesToHex(random, .lower);
         const tmp_name = try alloc.print(".tmp-{s}-{s}", .{ suffix, entry.name });
         const tmp = try Io.Dir.path.join(alloc, &.{ target_dir, tmp_name });
 
@@ -762,7 +768,7 @@ fn filesEqual(alloc: Allocator, io: Io, a: []const u8, b: []const u8) bool {
     const cwd = Io.Dir.cwd();
     const a_bytes = cwd.readFileAlloc(io, a, alloc, .limited(64 * 1024 * 1024)) catch return false;
     const b_bytes = cwd.readFileAlloc(io, b, alloc, .limited(64 * 1024 * 1024)) catch return false;
-    return std.mem.eql(u8, a_bytes, b_bytes);
+    return mem.eql(u8, a_bytes, b_bytes);
 }
 
 /// Remove a run directory, including the mode-000 `work/work` directory that
@@ -813,7 +819,7 @@ pub fn cleanStaleRunsWithOptions(
     while (try it.next(io)) |entry| {
         if (entry.kind != .directory) continue;
         if (entry.name.len == 0) continue;
-        if (entry.name[0] == '.' and !std.mem.startsWith(u8, entry.name, run_temp_prefix)) continue;
+        if (entry.name[0] == '.' and !mem.startsWith(u8, entry.name, run_temp_prefix)) continue;
         const stat = dir.statFile(io, entry.name, .{}) catch continue;
         const mtime_ns: i64 = @intCast(stat.mtime.nanoseconds);
         if (now_ns < mtime_ns) continue;
@@ -902,13 +908,13 @@ fn hasTempEntry(io: Io, dir_path: []const u8) !bool {
     defer dir.close(io);
     var it = dir.iterate();
     while (try it.next(io)) |entry| {
-        if (std.mem.find(u8, entry.name, ".tmp-") != null) return true;
+        if (mem.find(u8, entry.name, ".tmp-") != null) return true;
     }
     return false;
 }
 
 test "layout creates cold directories and recreates them" {
-    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    var arena_state: ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const alloc = arena_state.allocator();
     const io = testing.io;
@@ -948,7 +954,7 @@ test "clone errno separates unsupported from real IO failures" {
 }
 
 test "copy fallback copies bytes and permissions" {
-    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    var arena_state: ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const alloc = arena_state.allocator();
     const io = testing.io;
@@ -971,7 +977,7 @@ test "copy fallback copies bytes and permissions" {
 }
 
 test "promotion copies new entries, replaces manifests, skips existing and z" {
-    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    var arena_state: ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const alloc = arena_state.allocator();
     const io = testing.io;
@@ -1049,7 +1055,7 @@ test "promotion copies new entries, replaces manifests, skips existing and z" {
 }
 
 test "a failed exit promotes nothing" {
-    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    var arena_state: ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const alloc = arena_state.allocator();
     const io = testing.io;
@@ -1091,7 +1097,7 @@ test "a failed exit promotes nothing" {
 }
 
 test "an output failure promotes no manifests" {
-    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    var arena_state: ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const alloc = arena_state.allocator();
     const io = testing.io;
@@ -1117,7 +1123,7 @@ test "an output failure promotes no manifests" {
 }
 
 test "concurrent promotion of one digest keeps one complete copy" {
-    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    var arena_state: ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const alloc = arena_state.allocator();
     const io = testing.io;
@@ -1155,12 +1161,12 @@ test "concurrent promotion of one digest keeps one complete copy" {
     defer dir.close(io);
     var it = dir.iterate();
     while (try it.next(io)) |entry| {
-        try testing.expect(!std.mem.startsWith(u8, entry.name, ".tmp-"));
+        try testing.expect(!mem.startsWith(u8, entry.name, ".tmp-"));
     }
 }
 
 test "stale runs are removed and mode-000 work dirs are cleaned" {
-    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    var arena_state: ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const alloc = arena_state.allocator();
     const io = testing.io;
@@ -1219,7 +1225,7 @@ test "stale runs are removed and mode-000 work dirs are cleaned" {
 }
 
 test "stale run cleanup handles a clean run directory" {
-    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    var arena_state: ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const alloc = arena_state.allocator();
     const io = testing.io;
@@ -1249,7 +1255,7 @@ fn spawnGlobalHelper(
     test_name: []const u8,
     root: []const u8,
     tool_id: []const u8,
-) !std.process.Child {
+) !Child {
     var env = try lease_test.environment(alloc);
     _ = env.orderedRemove("TESTINGX_FILTER");
     _ = env.orderedRemove("TESTINGX_SKIP");
@@ -1301,7 +1307,7 @@ fn expectGenerationLease(
 test "global run leases skip a live old run and release cleanly" {
     const test_name = "global run leases skip a live old run and release cleanly";
     if (builtin.os.tag == .windows) return error.SkipZigTest;
-    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    var arena_state: ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const alloc = arena_state.allocator();
     const io = testing.io;
@@ -1352,7 +1358,7 @@ test "global run leases skip a live old run and release cleanly" {
 test "global run leases release on interruption" {
     const test_name = "global run leases release on interruption";
     if (builtin.os.tag == .windows) return error.SkipZigTest;
-    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    var arena_state: ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const alloc = arena_state.allocator();
     const io = testing.io;
@@ -1394,7 +1400,7 @@ test "global run leases release on interruption" {
 }
 
 test "overlay policy honors explicit global cache and off switch" {
-    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    var arena_state: ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const alloc = arena_state.allocator();
     const cwd = "/work/project";

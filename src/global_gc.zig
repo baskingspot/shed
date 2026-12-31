@@ -7,8 +7,11 @@
 //! Packages, worktrees, `global/v1`, and the legacy Zig cache stay untouched.
 
 const std = @import("std");
+const fmt = std.fmt;
+const ArenaAllocator = std.heap.ArenaAllocator;
 const Io = std.Io;
-const Allocator = std.mem.Allocator;
+const mem = std.mem;
+const Allocator = mem.Allocator;
 const testing = std.testing;
 
 const global = @import("global.zig");
@@ -161,7 +164,7 @@ fn resetLayer(
 
     var random: [8]u8 = undefined;
     io.random(&random);
-    const hex = std.fmt.bytesToHex(random, .lower);
+    const hex = fmt.bytesToHex(random, .lower);
     const name = try alloc.print("{s}-{s}", .{ prefix, hex });
     const target = try Io.Dir.path.join(alloc, &.{ trash_dir, name });
     try Io.Dir.renameAbsolute(source, target, io);
@@ -214,7 +217,7 @@ fn makeOutput(alloc: Allocator, io: Io, p: global.Paths, id: []const u8, data: [
 }
 
 test "a zero budget is disabled" {
-    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    var arena_state: ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const alloc = arena_state.allocator();
     const io = testing.io;
@@ -231,7 +234,7 @@ test "a zero budget is disabled" {
 }
 
 test "dry run reports the exact aggregate without changes" {
-    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    var arena_state: ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const alloc = arena_state.allocator();
     const io = testing.io;
@@ -251,7 +254,7 @@ test "dry run reports the exact aggregate without changes" {
 }
 
 test "reset removes outputs and tools but preserves packages and v1" {
-    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    var arena_state: ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const alloc = arena_state.allocator();
     const io = testing.io;
@@ -275,7 +278,7 @@ test "reset removes outputs and tools but preserves packages and v1" {
 }
 
 test "a generation at budget is kept" {
-    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    var arena_state: ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const alloc = arena_state.allocator();
     const io = testing.io;
@@ -293,7 +296,7 @@ test "a generation at budget is kept" {
 }
 
 test "a busy generation changes nothing" {
-    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    var arena_state: ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const alloc = arena_state.allocator();
     const io = testing.io;
@@ -315,7 +318,7 @@ test "a busy generation changes nothing" {
 }
 
 test "an interrupted reset cold-starts and later recovers trash" {
-    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    var arena_state: ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const alloc = arena_state.allocator();
     const io = testing.io;
@@ -344,7 +347,7 @@ test "an interrupted reset cold-starts and later recovers trash" {
 }
 
 test "a missing trash parent does not look like a missing source" {
-    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    var arena_state: ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const alloc = arena_state.allocator();
     const io = testing.io;
@@ -364,7 +367,7 @@ test "a missing trash parent does not look like a missing source" {
 }
 
 test "trash recovery supports dry-run and real cleanup" {
-    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    var arena_state: ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const alloc = arena_state.allocator();
     const io = testing.io;

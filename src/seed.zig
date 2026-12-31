@@ -10,8 +10,11 @@
 //! mtime, which never match another checkout.
 
 const std = @import("std");
+const ArrayList = std.ArrayList;
+const ArenaAllocator = std.heap.ArenaAllocator;
 const Io = std.Io;
-const Allocator = std.mem.Allocator;
+const mem = std.mem;
+const Allocator = mem.Allocator;
 const testing = std.testing;
 
 const Record = @import("record.zig").Record;
@@ -56,19 +59,19 @@ pub fn fromSibling(
     if (!cacheIsEmpty(alloc, store.io, dest_cache)) return .empty;
 
     const keys = store.listKeys(alloc) catch return .empty;
-    var candidates: std.ArrayList(Candidate) = .empty;
+    var candidates: ArrayList(Candidate) = .empty;
     for (keys) |key| {
-        if (std.mem.eql(u8, key, dest_key)) continue;
+        if (mem.eql(u8, key, dest_key)) continue;
         const rec = store.readRecord(alloc, key) orelse continue;
         if (rec.incremental) continue;
         const source_repo = rec.repo orelse continue;
-        if (!std.mem.eql(u8, repo, source_repo)) continue;
+        if (!mem.eql(u8, repo, source_repo)) continue;
         const source_cache = store.cacheDir(alloc, key) catch continue;
         const source_h = Io.Dir.path.join(alloc, &.{ source_cache, "h" }) catch continue;
         if (!hasManifest(store.io, source_h)) continue;
         candidates.append(alloc, .{ .key = key, .last_used_ns = rec.last_used_ns }) catch continue;
     }
-    std.mem.sort(Candidate, candidates.items, {}, moreRecentFirst);
+    mem.sort(Candidate, candidates.items, {}, moreRecentFirst);
 
     for (candidates.items) |candidate| {
         const maybe_lease = store.tryAcquireExclusiveLease(alloc, candidate.key) catch continue;
@@ -77,7 +80,7 @@ pub fn fromSibling(
 
         const source_cache = store.cacheDir(alloc, candidate.key) catch continue;
         var stats: Stats = seedTrees(alloc, store.io, source_cache, dest_cache) catch |err| {
-            std.log.debug("seed from {s} failed: {t}", .{ candidate.key, err });
+            log.debug("seed from {s} failed: {t}", .{ candidate.key, err });
             continue;
         };
         stats.source_key = candidate.key;
@@ -103,7 +106,7 @@ fn hasManifest(io: Io, h_dir: []const u8) bool {
     var it = dir.iterate();
     while (it.next(io) catch null) |entry| {
         if (entry.kind != .file) continue;
-        if (std.mem.eql(u8, entry.name, "timestamp")) continue;
+        if (mem.eql(u8, entry.name, "timestamp")) continue;
         return true;
     }
     return false;
@@ -152,7 +155,7 @@ fn copyDirFiles(
     var it = dir.iterate();
     while (try it.next(io)) |entry| {
         if (entry.kind != .file) continue;
-        if (std.mem.eql(u8, entry.name, "timestamp")) continue;
+        if (mem.eql(u8, entry.name, "timestamp")) continue;
         const source_path = try Io.Dir.path.join(alloc, &.{ source_dir, entry.name });
         const dest_path = try Io.Dir.path.join(alloc, &.{ dest_dir, entry.name });
         const stat = dir.statFile(io, entry.name, .{}) catch continue;
@@ -220,7 +223,7 @@ fn linkTree(
 }
 
 test "seed copies manifests and links outputs from a sibling" {
-    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    var arena_state: ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const alloc = arena_state.allocator();
     const io = testing.io;
@@ -275,7 +278,7 @@ test "seed copies manifests and links outputs from a sibling" {
 }
 
 test "seed skips a sibling of another repository" {
-    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    var arena_state: ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const alloc = arena_state.allocator();
     const io = testing.io;

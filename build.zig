@@ -1,6 +1,8 @@
 const std = @import("std");
+const Build = std.Build;
+const mem = std.mem;
 
-pub fn build(b: *std.Build) void {
+pub fn build(b: *Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
 
@@ -113,7 +115,7 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&fmt_check.step);
 }
 
-fn getVersion(b: *std.Build) []const u8 {
+fn getVersion(b: *Build) []const u8 {
     // A Nix build has no `.git`, so the package passes the version it read
     // from build.zig.zon.
     if (b.option(
@@ -131,13 +133,13 @@ fn getVersion(b: *std.Build) []const u8 {
         .success => |stdout| stdout,
         else => return "0.0.0",
     };
-    const trimmed = std.mem.trim(u8, git_describe, " \n\r");
+    const trimmed = mem.trim(u8, git_describe, " \n\r");
     const without_v = if (trimmed.len > 0 and trimmed[0] == 'v') trimmed[1..] else trimmed;
 
-    if (std.mem.findScalar(u8, without_v, '-')) |dash_idx| {
+    if (mem.findScalar(u8, without_v, '-')) |dash_idx| {
         const tag_part = without_v[0..dash_idx];
         const rest = without_v[dash_idx + 1 ..];
-        if (std.mem.findScalar(u8, rest, '-')) |second_dash| {
+        if (mem.findScalar(u8, rest, '-')) |second_dash| {
             const count = rest[0..second_dash];
             const hash = rest[second_dash + 1 ..];
             const hash_without_g = if (hash.len > 0 and hash[0] == 'g') hash[1..] else hash;

@@ -4,8 +4,11 @@
 //! emptying the cache never loses the facts collection needs.
 
 const std = @import("std");
+const ArenaAllocator = std.heap.ArenaAllocator;
 const Io = std.Io;
-const Allocator = std.mem.Allocator;
+const json = std.json;
+const mem = std.mem;
+const Allocator = mem.Allocator;
 const testing = std.testing;
 
 pub const version: u8 = 1;
@@ -34,7 +37,7 @@ pub const Record = struct {
 pub fn load(alloc: Allocator, io: Io, path: []const u8) ?Record {
     const bytes = Io.Dir.cwd().readFileAlloc(io, path, alloc, .limited(max_bytes)) catch
         return null;
-    const parsed = std.json.parseFromSliceLeaky(Record, alloc, bytes, .{
+    const parsed = json.parseFromSliceLeaky(Record, alloc, bytes, .{
         .ignore_unknown_fields = true,
     }) catch return null;
     if (parsed.version != version) return null;
@@ -43,7 +46,7 @@ pub fn load(alloc: Allocator, io: Io, path: []const u8) ?Record {
 }
 
 pub fn save(alloc: Allocator, io: Io, path: []const u8, rec: Record) !void {
-    const bytes = try std.json.Stringify.valueAlloc(alloc, rec, .{
+    const bytes = try json.Stringify.valueAlloc(alloc, rec, .{
         .whitespace = .indent_2,
         .emit_null_optional_fields = false,
     });
@@ -57,7 +60,7 @@ pub fn save(alloc: Allocator, io: Io, path: []const u8, rec: Record) !void {
 }
 
 test "a record round trips" {
-    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    var arena_state: ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const alloc = arena_state.allocator();
     const io = testing.io;
@@ -84,7 +87,7 @@ test "a record round trips" {
 }
 
 test "a missing record loads as null" {
-    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    var arena_state: ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const io = testing.io;
 
@@ -97,7 +100,7 @@ test "a missing record loads as null" {
 }
 
 test "a record with another schema version is ignored" {
-    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    var arena_state: ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const alloc = arena_state.allocator();
     const io = testing.io;

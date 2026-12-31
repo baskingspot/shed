@@ -3,8 +3,9 @@
 const std = @import("std");
 const Io = std.Io;
 const mem = std.mem;
-const Allocator = std.mem.Allocator;
+const Allocator = mem.Allocator;
 const process = std.process;
+const Child = process.Child;
 const EnvironMap = process.Environ.Map;
 const testing = std.testing;
 
@@ -31,7 +32,7 @@ pub fn spawn(
     io: Io,
     test_name: []const u8,
     env: *const EnvironMap,
-) !process.Child {
+) !Child {
     const executable = try process.executablePathAlloc(io, alloc);
     const filter = try alloc.print("--filter={s}", .{test_name});
     return process.spawn(io, .{
@@ -48,7 +49,7 @@ pub fn spawn(
     });
 }
 
-pub fn readLine(alloc: Allocator, io: Io, child: *process.Child) ![]const u8 {
+pub fn readLine(alloc: Allocator, io: Io, child: *Child) ![]const u8 {
     var buffer: [128]u8 = undefined;
     var reader = child.stdout.?.reader(io, &buffer);
     const line = try reader.interface.takeDelimiterExclusive('\n');
@@ -70,7 +71,7 @@ pub fn waitForParent(io: Io) !void {
     _ = try reader.interface.readSliceShort(&byte);
 }
 
-pub fn stop(io: Io, child: *process.Child) !void {
+pub fn stop(io: Io, child: *Child) !void {
     try child.stdin.?.writeStreamingAll(io, "x");
     child.stdin.?.close(io);
     child.stdin = null;
@@ -82,6 +83,6 @@ pub fn stop(io: Io, child: *process.Child) !void {
 }
 
 /// Terminate and reap the helper. The kernel releases every lease it held.
-pub fn interrupt(io: Io, child: *process.Child) void {
+pub fn interrupt(io: Io, child: *Child) void {
     child.kill(io);
 }

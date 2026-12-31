@@ -27,18 +27,23 @@
 //! between a build creating it and locking it.
 
 const std = @import("std");
+const ArrayList = std.ArrayList;
 const Hash = std.crypto.hash.Blake3;
+const fmt = std.fmt;
+const ArenaAllocator = std.heap.ArenaAllocator;
+const Io = std.Io;
+const mem = std.mem;
+const Allocator = mem.Allocator;
+const process = std.process;
+const EnvironMap = process.Environ.Map;
+const testing = std.testing;
 
 const record = @import("record.zig");
 const Record = @import("record.zig").Record;
 
-const log = std.log.scoped(.shed);
-const Io = std.Io;
-const Allocator = std.mem.Allocator;
-const EnvironMap = std.process.Environ.Map;
-const testing = std.testing;
-
 const Store = @This();
+
+const log = std.log.scoped(.shed);
 
 io: Io,
 alloc: Allocator,
@@ -132,7 +137,7 @@ pub fn leasePath(self: *const Store, alloc: Allocator, key: []const u8) ![]const
 pub fn keyFor(alloc: Allocator, canonical_root: []const u8) ![]const u8 {
     var digest: [32]u8 = undefined;
     Hash.hash(canonical_root, &digest, .{});
-    const hex = std.fmt.bytesToHex(digest, .lower);
+    const hex = fmt.bytesToHex(digest, .lower);
     return alloc.dupe(u8, &hex);
 }
 
@@ -157,7 +162,7 @@ pub fn listKeys(self: *Store, alloc: Allocator) ![]const []const u8 {
     };
     defer dir.close(self.io);
 
-    var keys: std.ArrayList([]const u8) = .empty;
+    var keys: ArrayList([]const u8) = .empty;
     var it = dir.iterate();
     while (try it.next(self.io)) |entry| {
         if (entry.kind != .directory) continue;
@@ -165,12 +170,12 @@ pub fn listKeys(self: *Store, alloc: Allocator) ![]const []const u8 {
         try keys.append(alloc, try alloc.dupe(u8, entry.name));
     }
     const owned = try keys.toOwnedSlice(alloc);
-    std.mem.sort([]const u8, owned, {}, lessThanString);
+    mem.sort([]const u8, owned, {}, lessThanString);
     return owned;
 }
 
 fn lessThanString(_: void, a: []const u8, b: []const u8) bool {
-    return std.mem.order(u8, a, b) == .lt;
+    return mem.order(u8, a, b) == .lt;
 }
 
 pub fn readRecord(self: *const Store, alloc: Allocator, key: []const u8) ?Record {
@@ -315,7 +320,7 @@ pub fn pruneStore(self: *Store, alloc: Allocator, dry_run: bool) !PruneStats {
     defer dir.close(self.io);
 
     const Candidate = struct { path: []const u8, bytes: u64 };
-    var candidates: std.ArrayList(Candidate) = .empty;
+    var candidates: ArrayList(Candidate) = .empty;
 
     var walker = try dir.walk(alloc);
     defer walker.deinit();
@@ -351,7 +356,7 @@ pub fn pruneStore(self: *Store, alloc: Allocator, dry_run: bool) !PruneStats {
 }
 
 test "keys are stable and distinct" {
-    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    var arena_state: ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const alloc = arena_state.allocator();
 
@@ -359,12 +364,12 @@ test "keys are stable and distinct" {
     const b = try Store.keyFor(alloc, "/work/b");
     const a_again = try Store.keyFor(alloc, "/work/a");
     try testing.expectEqualStrings(a, a_again);
-    try testing.expect(!std.mem.eql(u8, a, b));
+    try testing.expect(!mem.eql(u8, a, b));
     try testing.expectEqual(@as(usize, 64), a.len);
 }
 
 test "a shared lease keeps a second exclusive lease out" {
-    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    var arena_state: ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const alloc = arena_state.allocator();
     const io = testing.io;
@@ -386,7 +391,7 @@ test "a shared lease keeps a second exclusive lease out" {
 }
 
 test "a cache directory is created under its key" {
-    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    var arena_state: ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const alloc = arena_state.allocator();
     const io = testing.io;
@@ -409,7 +414,7 @@ test "a cache directory is created under its key" {
 }
 
 test "store prune removes only unlinked blobs" {
-    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    var arena_state: ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const alloc = arena_state.allocator();
     const io = testing.io;
