@@ -15,6 +15,7 @@
       # toolchain version: pick that once, in the import.
       imports = with inputs.baskingspot.flakeModules; [
         base
+        shed
         docs
         shell
         zig."0.17"
@@ -32,14 +33,19 @@
           orgPkgs = pkgs.extend inputs.baskingspot.overlays.default;
         in
         {
-          packages = rec {
-            shed = orgPkgs.callPackage ./nix/package.nix { };
-            default = shed;
-          };
+          packages =
+            let
+              shed = orgPkgs.callPackage ./nix/package.nix { };
+            in
+            {
+              shed = pkgs.lib.mkForce shed;
+              default = shed;
+            };
 
           devShells.default = pkgs.mkShell {
             inputsFrom = [
               config.devShells.base
+              config.devShells.shed
               config.devShells.docs
               config.devShells.shell
               config.devShells."zig-0-17"
