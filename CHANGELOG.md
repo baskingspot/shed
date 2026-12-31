@@ -5,6 +5,10 @@ All notable changes to shed are recorded here. The format follows
 
 ## [Unreleased]
 
+### Changed
+
+- Running `shed` with no command prints help and exits 0 instead of reporting a missing command.
+
 ## [0.1.1] - 2026-12-30
 
 ### Fixed

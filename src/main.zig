@@ -190,8 +190,8 @@ pub fn main(init: process.Init) !u8 {
     defer stdio.flush();
 
     if (argv.len == 0) {
-        try writeMissingCommand(stderr);
-        return 1;
+        try stdout.writeAll(help_text);
+        return 0;
     }
 
     const cwd = process.currentPathAlloc(io, arena) catch ".";
@@ -237,8 +237,8 @@ pub fn runCli(
     if (isZigName(base)) return runWrap(ctx, argv, stderr);
 
     if (argv.len == 0) {
-        try writeMissingCommand(stderr);
-        return 1;
+        try stdout.writeAll(help_text);
+        return 0;
     }
     const name = argv[0];
     const rest = argv[1..];
@@ -266,10 +266,6 @@ pub fn runCli(
 fn runVersion(stdout: *Io.Writer) !u8 {
     try stdout.print("shed {s}\n", .{version_text});
     return 0;
-}
-
-fn writeMissingCommand(stderr: *Io.Writer) !void {
-    try stderr.writeAll("shed: missing command\nRun 'shed help' for commands.\n");
 }
 
 fn writeUnknownCommand(stderr: *Io.Writer, command: []const u8) !void {
@@ -1060,6 +1056,30 @@ test "help prints usage and succeeds" {
         out_writer.buffered(),
         "Run `shed help <command>`",
     ) != null);
+}
+
+test "no command prints help and succeeds" {
+    var arena_state: ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const io = testing.io;
+    var env: EnvironMap = .init(arena);
+
+    var out_buf: [8192]u8 = undefined;
+    var out_writer: Io.Writer = .fixed(&out_buf);
+    var err_buf: [1024]u8 = undefined;
+    var err_writer: Io.Writer = .fixed(&err_buf);
+
+    const code = try runCli(.{
+        .io = io,
+        .arena = arena,
+        .env = &env,
+        .cwd = "/",
+        .self_exe = null,
+    }, "shed", &.{}, &out_writer, &err_writer);
+    try testing.expectEqual(@as(u8, 0), code);
+    try testing.expectEqualStrings(help_text, out_writer.buffered());
+    try testing.expectEqual(@as(usize, 0), err_writer.buffered().len);
 }
 
 test "command help is specific to the command" {
