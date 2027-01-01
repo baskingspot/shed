@@ -158,8 +158,8 @@ const update_help =
     \\Move direct dependencies to newer pins and write build.zig.zon. With no
     \\arguments, update every eligible direct dependency. A named dependency
     \\may name a tag, a branch, or a commit after @. Tag pins move to the
-    \\newest compatible release; --latest crosses a major version, or a 0.x
-    \\minor. Commit pins stay frozen unless named with a ref. Branch pins
+    \\newest compatible release; --latest crosses a major version. Commit
+    \\pins stay frozen unless named with a ref. Branch pins
     \\re-fetch the same ref and update the hash. Path and unknown dependencies
     \\are skipped.
     \\

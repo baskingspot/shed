@@ -314,7 +314,7 @@ Each dependency has a pin kind:
 `shed outdated` prints one row per direct dependency with its pin kind,
 current value, newest release, and status. `current` means no newer release.
 `update` means a newer compatible release exists. `newer` means the newest
-release crosses the compatibility guard. `frozen` marks a commit pin, and
+release crosses the major-version guard. `frozen` marks a commit pin, and
 `floating` marks a branch pin. `--check` exits 1 when a newer release exists or
 a lookup fails.
 
@@ -322,7 +322,7 @@ a lookup fails.
 $ shed outdated
 name      pin  current  latest   status
 cli       tag  v0.4.0   v0.4.0   current
-stdx      tag  v0.11.0  v0.12.0  newer
+stdx      tag  v0.11.0  v0.12.0  update
 tool      tag  v1.2.0   v1.3.0   update
 local     path -        -        path
 mystery   unknown -     -        unknown
@@ -340,7 +340,7 @@ not commit, and `--dry-run` prints the plan without writing the manifest.
 
 With no arguments, `shed update` considers every direct dependency:
 
-- A tag pin moves to the newest compatible release. The guard keeps the same major for `1.0` and above, and the same minor for `0.x`. `--latest` crosses the guard. If the newest release is outside the guard and a newer compatible release exists, the update takes the compatible one.
+- A tag pin moves to the newest compatible release. The guard keeps the same major version, so `0.x` minor releases update by default and `1.x` to `2.x` needs `--latest`. If the newest release crosses a major version and a newer release with the same major exists, the update takes the same-major one.
 - A commit pin stays put. Name it with a ref to move it.
 - A branch pin re-fetches the same URL and updates the hash when the content changed.
 - A path or unknown pin is skipped.

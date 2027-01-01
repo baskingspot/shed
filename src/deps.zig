@@ -746,9 +746,9 @@ test "probe reports tag updates, frozen commits, floating branches, and skipped 
     try testing.expectEqual(@as(u32, 0), report.errors);
 
     try testing.expectEqualStrings("cli", report.rows[0].key);
-    try testing.expectEqual(RowState.newer, report.rows[0].state);
+    try testing.expectEqual(RowState.update, report.rows[0].state);
     try testing.expectEqualStrings("v0.5.0", report.rows[0].latest);
-    try testing.expectEqual(RowState.newer, report.rows[1].state);
+    try testing.expectEqual(RowState.update, report.rows[1].state);
     try testing.expectEqualStrings("v0.12.0", report.rows[1].latest);
     try testing.expectEqual(RowState.frozen, report.rows[2].state);
     try testing.expectEqual(RowState.floating, report.rows[3].state);
@@ -787,7 +787,7 @@ test "plan updates compatible tags, ignores frozen commits, and writes the manif
             },
         },
         .hashes = &.{
-            .{ .url = "https://baskingspot.dev/cli/v0.4.1.tar.gz", .hash = "cli-0.4.1-new" },
+            .{ .url = "https://baskingspot.dev/cli/v0.5.0.tar.gz", .hash = "cli-0.5.0-new" },
         },
     };
     const backend = fake.backend();
@@ -806,19 +806,19 @@ test "plan updates compatible tags, ignores frozen commits, and writes the manif
     try testing.expectEqual(@as(u32, 0), result.errors);
     try testing.expectEqual(@as(usize, 1), result.changes.len);
     try testing.expectEqualStrings("cli", result.changes[0].key);
-    try testing.expectEqualStrings("v0.4.1", result.changes[0].new_label);
+    try testing.expectEqualStrings("v0.5.0", result.changes[0].new_label);
     try testing.expectEqualStrings(
-        "https://baskingspot.dev/cli/v0.4.1.tar.gz",
+        "https://baskingspot.dev/cli/v0.5.0.tar.gz",
         result.changes[0].new_url,
     );
-    try testing.expectEqualStrings("cli-0.4.1-new", result.changes[0].new_hash);
+    try testing.expectEqualStrings("cli-0.5.0-new", result.changes[0].new_hash);
 
     const rendered = try parsed.render(arena, &.{.{
         .dep_index = result.changes[0].dep_index,
         .url = result.changes[0].new_url,
         .hash = result.changes[0].new_hash,
     }});
-    try testing.expect(mem.find(u8, rendered, "cli-0.4.1-new") != null);
+    try testing.expect(mem.find(u8, rendered, "cli-0.5.0-new") != null);
     try testing.expect(mem.find(u8, rendered, "frozen-0.1.0-abc") != null);
 
     const frozen_note = result.notes[0];
@@ -848,12 +848,12 @@ test "plan --latest crosses a compatibility boundary" {
             .repo = "https://github.com/baskingspot/stdx",
             .text =
             \\1111111111111111111111111111111111111111 refs/tags/v0.11.0
-            \\2222222222222222222222222222222222222222 refs/tags/v0.12.0
+            \\2222222222222222222222222222222222222222 refs/tags/v1.0.0
             ,
         }},
         .hashes = &.{.{
-            .url = "https://baskingspot.dev/stdx/v0.12.0.tar.gz",
-            .hash = "stdx-0.12.0-new",
+            .url = "https://baskingspot.dev/stdx/v1.0.0.tar.gz",
+            .hash = "stdx-1.0.0-new",
         }},
     };
     const backend = fake.backend();
@@ -886,7 +886,7 @@ test "plan --latest crosses a compatibility boundary" {
         .{ .latest = true },
     );
     try testing.expectEqual(@as(usize, 1), moved.changes.len);
-    try testing.expectEqualStrings("v0.12.0", moved.changes[0].new_label);
+    try testing.expectEqualStrings("v1.0.0", moved.changes[0].new_label);
 }
 
 test "an explicit ref pins a commit, tag, or branch" {

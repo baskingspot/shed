@@ -71,11 +71,10 @@ pub const Version = struct {
         return self.patch > other.patch;
     }
 
-    /// Cargo's compatibility rule: the same major for 1.0 and above, the same
-    /// minor for 0.x.
+    /// The major version is the compatibility boundary. Zig pins carry no
+    /// caret requirement, and 0.x minor releases are ordinary updates.
     pub fn compatibleWith(self: Version, current: Version) bool {
-        if (current.major > 0) return self.major == current.major;
-        return self.major == 0 and self.minor == current.minor;
+        return self.major == current.major;
     }
 };
 
@@ -659,14 +658,15 @@ test "invalid custom rules are rejected" {
     ));
 }
 
-test "compatibility follows the major rule and the 0.x minor rule" {
+test "compatibility uses the major version as the boundary" {
     const v1_2_3 = parseVersionTag("v1.2.3").?;
     try testing.expect((parseVersionTag("v1.3.0").?).compatibleWith(v1_2_3));
     try testing.expect(!(parseVersionTag("v2.0.0").?).compatibleWith(v1_2_3));
 
     const v0_11_0 = parseVersionTag("v0.11.0").?;
     try testing.expect((parseVersionTag("v0.11.4").?).compatibleWith(v0_11_0));
-    try testing.expect(!(parseVersionTag("v0.12.0").?).compatibleWith(v0_11_0));
+    try testing.expect((parseVersionTag("v0.12.0").?).compatibleWith(v0_11_0));
+    try testing.expect(!(parseVersionTag("v1.0.0").?).compatibleWith(v0_11_0));
 
     try testing.expect(parseVersionTag("v0.12.0").?.newerThan(v0_11_0));
     try testing.expect(parseVersionTag("0.1.0") != null);

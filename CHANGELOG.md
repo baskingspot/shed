@@ -5,6 +5,10 @@ All notable changes to shed are recorded here. The format follows
 
 ## [Unreleased]
 
+### Changed
+
+- `shed update` treats the major version as the compatibility boundary, so `0.x` minor releases update by default and crossing a major version needs `--latest`.
+
 ## [0.2.0] - 2027-01-01
 
 ### Added
