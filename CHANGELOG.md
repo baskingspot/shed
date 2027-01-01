@@ -5,6 +5,8 @@ All notable changes to shed are recorded here. The format follows
 
 ## [Unreleased]
 
+## [0.2.0] - 2027-01-01
+
 ### Added
 
 - `shed outdated` lists each direct `build.zig.zon` dependency against upstream release tags. It reports tag, commit, branch, path, and unknown pins, and `--check` exits 1 when a newer release exists or a lookup fails.
