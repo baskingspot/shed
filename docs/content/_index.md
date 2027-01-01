@@ -293,40 +293,6 @@ Output is `no duplicate outputs across N scanned files`, or `would link` or
 `linked N files in G groups, X saved`, followed by skipped caches and pruned
 blobs when nonzero.
 
-# Status
-
-`shed status` shows the cache root, worktree usage, apparent sizes for the
-global layers and the store, and one row per managed checkout. It reads
-`SHED_IDLE_DAYS`, `SHED_MAX_SIZE`, and `SHED_GLOBAL_MAX_SIZE` from the
-environment; it takes no budget options.
-
-```console
-$ shed status
-worktrees: 1 cache, 812 MiB used of 20 GiB budget; idle after 14d
-global apparent: shared 1.4 GiB, tools 318 MiB, runs 0 B
-global: 1.7 GiB of 10 GiB apparent
-store apparent: 402 MiB
-root: /home/you/.cache/shed
-
-      size  last used  state  checkout
-   812 MiB     2d ago  live   /home/you/src/project
-```
-
-The first line counts worktree caches and their apparent size against the
-worktree budget, and shows the idle window. The `global apparent` line splits
-`global/v2` into shared outputs and packages, tool layers, and runs, and adds
-pending trash when it exists. The `global` line appears only when
-`SHED_GLOBAL_MAX_SIZE` is greater than zero; it compares `shared/o` plus `tools`
-with the budget, not packages. The store line is `store/v1`. Sizes are apparent
-bytes, and `(incomplete)` marks one that could not be fully measured.
-
-A cache row has state `live`, `idle` (older than the idle window), `in use`
-(a build holds its lease), `gone` (the checkout directory is missing), or
-`no record` (the cache has no valid `record.json`). Rows sort by checkout path.
-`no managed caches` replaces the table when none exist. Output to a pipe is
-plain. A terminal colors states according to `NO_COLOR`, `CLICOLOR_FORCE`, and
-`TERM`.
-
 # Dependencies
 
 `shed outdated` and `shed update` operate on the direct dependencies in the
@@ -420,6 +386,40 @@ rule can override a built-in one. A URL that matches no rule is reported as
 The current check finds releases with `git ls-remote` and the new hash with
 `zig fetch`. It does not walk transitive dependencies or verify the whole
 dependency graph after an update.
+
+# Status
+
+`shed status` shows the cache root, worktree usage, apparent sizes for the
+global layers and the store, and one row per managed checkout. It reads
+`SHED_IDLE_DAYS`, `SHED_MAX_SIZE`, and `SHED_GLOBAL_MAX_SIZE` from the
+environment; it takes no budget options.
+
+```console
+$ shed status
+worktrees: 1 cache, 812 MiB used of 20 GiB budget; idle after 14d
+global apparent: shared 1.4 GiB, tools 318 MiB, runs 0 B
+global: 1.7 GiB of 10 GiB apparent
+store apparent: 402 MiB
+root: /home/you/.cache/shed
+
+      size  last used  state  checkout
+   812 MiB     2d ago  live   /home/you/src/project
+```
+
+The first line counts worktree caches and their apparent size against the
+worktree budget, and shows the idle window. The `global apparent` line splits
+`global/v2` into shared outputs and packages, tool layers, and runs, and adds
+pending trash when it exists. The `global` line appears only when
+`SHED_GLOBAL_MAX_SIZE` is greater than zero; it compares `shared/o` plus `tools`
+with the budget, not packages. The store line is `store/v1`. Sizes are apparent
+bytes, and `(incomplete)` marks one that could not be fully measured.
+
+A cache row has state `live`, `idle` (older than the idle window), `in use`
+(a build holds its lease), `gone` (the checkout directory is missing), or
+`no record` (the cache has no valid `record.json`). Rows sort by checkout path.
+`no managed caches` replaces the table when none exist. Output to a pipe is
+plain. A terminal colors states according to `NO_COLOR`, `CLICOLOR_FORCE`, and
+`TERM`.
 
 # Setup
 
