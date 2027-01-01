@@ -1,5 +1,5 @@
-//! shed: keep Zig's local build caches per checkout, deduplicated, and
-//! collected.
+//! shed: keep Zig's local build caches per checkout and its dependency pins
+//! current.
 
 const std = @import("std");
 const ArrayList = std.ArrayList;
@@ -49,7 +49,7 @@ const Command = enum {
 };
 
 const help_text =
-    \\shed - manage Zig's local build caches
+    \\shed - manage Zig's build caches and dependency pins
     \\
     \\Usage:
     \\  shed <command> [options]
@@ -59,8 +59,8 @@ const help_text =
     \\  status             Show the cache root, layers, and managed checkouts
     \\  gc [options]       Remove caches whose checkout is gone, idle, or over budget
     \\  dedupe [options]   Hardlink identical outputs across caches
-    \\  outdated [options] Check direct dependencies for newer releases
-    \\  update [dep...]    Update direct dependencies and write build.zig.zon
+    \\  outdated [options] Check direct build.zig.zon pins for newer releases
+    \\  update [dep...]    Update direct build.zig.zon pins and rewrite the file
     \\  setup              Link the zig shim and print PATH instructions
     \\  version            Print the version
     \\  help [command]     Show this text, or help for one command
@@ -398,7 +398,12 @@ fn runGc(ctx: Context, rest: []const []const u8, stdout: *Io.Writer, stderr: *Io
     };
     defer store.unlockFile(sweep_lock);
     const now_ns = wrap.wallNs(ctx.io);
-    const stats = try gc.collect(&store, ctx.arena, opts, now_ns);
+    const stats = blk: {
+        var spinner: Spinner = try .init(ctx.arena, ctx.io, .stderr(), progressEnabled(ctx));
+        defer spinner.finish();
+        spinner.setLabel(if (opts.dry_run) "scanning caches" else "collecting caches");
+        break :blk try gc.collect(&store, ctx.arena, opts, now_ns);
+    };
     if (!opts.dry_run) {
         store.markSwept() catch |err| log.debug("sweep stamp was not written: {t}", .{err});
     }
@@ -693,7 +698,12 @@ fn runDedupe(ctx: Context, rest: []const []const u8, stdout: *Io.Writer, stderr:
         return 1;
     };
     defer store.unlockFile(sweep_lock);
-    const stats = try dedupe.run(&store, ctx.arena, opts);
+    const stats = blk: {
+        var spinner: Spinner = try .init(ctx.arena, ctx.io, .stderr(), progressEnabled(ctx));
+        defer spinner.finish();
+        spinner.setLabel(if (opts.dry_run) "scanning outputs" else "deduplicating outputs");
+        break :blk try dedupe.run(&store, ctx.arena, opts);
+    };
     if (stats.groups_linked == 0) {
         try stdout.print("no duplicate outputs across {d} scanned file{s}\n", .{
             stats.files_scanned,
@@ -787,10 +797,20 @@ fn runStatus(ctx: Context, rest: []const []const u8, stdout: *Io.Writer, stderr:
     var store = try storeFor(ctx);
     try store.ensure();
     const now_ns = wrap.wallNs(ctx.io);
-    const snapshot = try collectStatus(ctx, &store, policy, now_ns);
+    const measured = blk: {
+        var spinner: Spinner = try .init(ctx.arena, ctx.io, .stderr(), progressEnabled(ctx));
+        defer spinner.finish();
+        spinner.setLabel("measuring caches");
+        const snapshot = try collectStatus(ctx, &store, policy, now_ns);
+        spinner.setLabel("measuring global cache");
+        const space = try measureSpace(ctx, &store);
+        break :blk .{ .snapshot = snapshot, .space = space };
+    };
+    const snapshot = measured.snapshot;
+    const space = measured.space;
 
     try writeStatusSummary(ctx, stdout, policy, snapshot);
-    try writeSpaceSummary(ctx, &store, stdout, policy.global_max_size);
+    try writeSpaceSummary(ctx, stdout, policy.global_max_size, space);
     try ctx.palette.paint(stdout, .bold, "root:");
     try stdout.print(" {s}\n", .{store.root});
 
@@ -980,18 +1000,23 @@ fn writeLeft(
     try writeSpaces(writer, width -| text.len);
 }
 
-fn writeSpaceSummary(
-    ctx: Context,
-    store: *const Store,
-    out: *Io.Writer,
-    global_max_size: u64,
-) !void {
+const SpaceSnapshot = struct {
+    shared_o: tree.StatusSize,
+    shared_bytes: u64,
+    shared_complete: bool,
+    tools: tree.StatusSize,
+    runs: tree.StatusSize,
+    trash_present: bool,
+    trash: tree.StatusSize,
+    store: tree.StatusSize,
+    global_incomplete: bool,
+};
+
+fn measureSpace(ctx: Context, store: *const Store) !SpaceSnapshot {
     const arena = ctx.arena;
     const p = try global.paths(arena, store);
     const shared_o = measureStatusSize(arena, ctx.io, p.shared_o);
     const shared_p = measureStatusSize(arena, ctx.io, p.shared_p);
-    const shared_bytes = shared_o.bytes +| shared_p.bytes;
-    const shared_complete = shared_o.complete and shared_p.complete;
     const tools = measureStatusSize(arena, ctx.io, p.tools);
     const runs = measureStatusSize(arena, ctx.io, p.runs);
     const trash_path = try Io.Dir.path.join(arena, &.{ p.root, ".trash" });
@@ -999,34 +1024,52 @@ fn writeSpaceSummary(
     const trash = measureStatusSize(arena, ctx.io, trash_path);
     const store_dir = try store.storeDir(arena);
     const store_bytes = measureStatusSize(arena, ctx.io, store_dir);
-    const global_incomplete = !shared_complete or !tools.complete or !runs.complete or
-        (trash_present and !trash.complete);
+    const shared_complete = shared_o.complete and shared_p.complete;
+    return .{
+        .shared_o = shared_o,
+        .shared_bytes = shared_o.bytes +| shared_p.bytes,
+        .shared_complete = shared_complete,
+        .tools = tools,
+        .runs = runs,
+        .trash_present = trash_present,
+        .trash = trash,
+        .store = store_bytes,
+        .global_incomplete = !shared_complete or !tools.complete or !runs.complete or
+            (trash_present and !trash.complete),
+    };
+}
 
+fn writeSpaceSummary(
+    ctx: Context,
+    out: *Io.Writer,
+    global_max_size: u64,
+    space: SpaceSnapshot,
+) !void {
     try ctx.palette.paint(out, .bold, "global apparent:");
     try out.writeAll(" shared ");
-    try formatSize(out, shared_bytes);
+    try formatSize(out, space.shared_bytes);
     try out.writeAll(", tools ");
-    try formatSize(out, tools.bytes);
+    try formatSize(out, space.tools.bytes);
     try out.writeAll(", runs ");
-    try formatSize(out, runs.bytes);
-    if (trash_present) {
+    try formatSize(out, space.runs.bytes);
+    if (space.trash_present) {
         try out.writeAll(", trash ");
-        try formatSize(out, trash.bytes);
+        try formatSize(out, space.trash.bytes);
     }
-    if (global_incomplete) try out.writeAll(" (incomplete)");
+    if (space.global_incomplete) try out.writeAll(" (incomplete)");
     try out.writeByte('\n');
     if (global_max_size > 0) {
         try ctx.palette.paint(out, .bold, "global:");
         try out.writeByte(' ');
-        try writeGlobalApparent(out, shared_o.bytes +| tools.bytes, global_max_size);
+        try writeGlobalApparent(out, space.shared_o.bytes +| space.tools.bytes, global_max_size);
         try out.print("{s}\n", .{
-            if (!shared_o.complete or !tools.complete) " (incomplete)" else "",
+            if (!space.shared_o.complete or !space.tools.complete) " (incomplete)" else "",
         });
     }
     try ctx.palette.paint(out, .bold, "store apparent:");
     try out.writeByte(' ');
-    try formatSize(out, store_bytes.bytes);
-    try out.print("{s}\n", .{if (store_bytes.complete) "" else " (incomplete)"});
+    try formatSize(out, space.store.bytes);
+    try out.print("{s}\n", .{if (space.store.complete) "" else " (incomplete)"});
 }
 
 fn formatSize(out: *Io.Writer, bytes: u64) !void {
@@ -1388,7 +1431,7 @@ test "help prints usage and succeeds" {
     try testing.expectEqual(@as(u8, 0), code);
     try testing.expectStringStartsWith(
         out_writer.buffered(),
-        "shed - manage Zig's local build caches",
+        "shed - manage Zig's build caches and dependency pins",
     );
     try testing.expect(mem.find(
         u8,

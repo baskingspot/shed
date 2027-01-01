@@ -2,7 +2,7 @@
 title = "shed"
 +++
 
-Keep Zig's local build caches per checkout, deduplicated, and collected.
+Keep Zig's local build caches per checkout and its dependency pins current.
 
 Zig never collects its local cache, and one shared `ZIG_LOCAL_CACHE_DIR` makes
 worktrees block each other on the same manifest file. shed gives each checkout
@@ -10,6 +10,12 @@ its own local cache under one managed root. It seeds a new worktree from a
 sibling of the same repository, hardlinks identical outputs through a content
 store, and removes caches whose checkout is gone, whose last build is old, or
 whose total passes a budget.
+
+A Zig dependency is a URL and a content hash, with no registry to list its
+releases. `shed outdated` checks every direct pin in `build.zig.zon` against
+the tags in its upstream repository. `shed update` rewrites a pin to a newer
+release or re-fetches a branch and updates its hash. A commit pin stays frozen
+unless you name a target.
 
 On Linux, shed also gives each build a private overlay view of Zig's global
 cache. Concurrent builds share compiled outputs without waiting on the build
@@ -21,7 +27,7 @@ their apparent size exceeds the budget and no build is using them.
 - [Global cache](#global-cache): on Linux, a private overlay shares compiled global-cache outputs and packages without shared manifest locks.
 - [Collection](#collection): `shed gc` removes caches whose checkout is gone, idle past the default 14-day window, or over the default 20 GiB budget, and resets global layers over an opt-in budget.
 - [Dedupe](#dedupe): `shed dedupe` hardlinks identical `o/` files across caches through `store/v1` and skips busy or incremental caches.
-- [Dependencies](#dependencies): `shed outdated` checks direct dependencies against upstream tags, and `shed update` moves tag pins or re-fetches branch pins in `build.zig.zon`.
+- [Dependencies](#dependencies): `shed outdated` compares direct `build.zig.zon` pins with upstream tags, and `shed update` moves tag pins or re-fetches branch pins and rewrites the URL and hash.
 - [Status](#status): `shed status` reports cache usage, global layer sizes, store size, and each managed checkout.
 - [Setup](#setup): `shed setup` links the `zig` shim and prints the `PATH` line; `SHED_ZIG` names the real compiler.
 - [Limits](#limits): what collection does not touch, where the global overlay does not run, and which caches stay private.
@@ -97,7 +103,10 @@ Set `SHED_CACHE_DIR` when you want a cache root other than the default,
 you want to try the overlay or a budget without touching a working cache. Run
 `shed zig build` in a checkout, then `shed status` to see the root and apparent
 sizes, and `shed gc --dry-run` to see what collection would remove before you
-run `shed gc`. A first build through the overlay is cold.
+run `shed gc`. A first build through the overlay is cold. On a terminal, shed
+draws a one-line spinner on stderr while it measures caches or waits for a
+network lookup, and clears it before printing results. Piped output has no
+progress line.
 
 # Local caches
 
@@ -331,7 +340,8 @@ Each dependency has a pin kind:
 - `tag`: the URL names a release tag, such as `https://baskingspot.dev/stdx/v0.11.0.tar.gz` or a GitHub tag archive. shed compares it with the upstream tags.
 - `commit`: a `git+` URL ends in a 40-character commit hash. The pin is frozen and never moves on its own.
 - `branch`: a `git+` URL names a branch or has no fragment, so it follows a moving ref. The manifest hash pins the content that was fetched.
-- `path`: a local `.path` dependency, or a URL with no known upstream. Both are reported and skipped.
+- `path`: a local `.path` dependency. It is reported and skipped.
+- `unknown`: a URL that matches no mapping has no upstream. It is reported and skipped.
 
 ## Check for updates
 
@@ -390,7 +400,7 @@ URLs are built in. A `git+` URL already names its repository.
 Add other sources to a config file at `$SHED_CONFIG`, else
 `$XDG_CONFIG_HOME/shed/config.zon`, else `~/.config/shed/config.zon`:
 
-```zon
+```zig
 .{
     .vanity = .{
         .{
@@ -407,11 +417,9 @@ Each `.git` template expands the captured values to the repository that
 rule can override a built-in one. A URL that matches no rule is reported as
 `unknown`.
 
-While a network lookup runs on a terminal, a one-line spinner reports what
-shed is checking or fetching on stderr. The spinner clears before the result
-prints. Piped output has no progress line. The current check finds releases
-with `git ls-remote` and the new hash with `zig fetch`. It does not walk
-transitive dependencies or verify the whole dependency graph after an update.
+The current check finds releases with `git ls-remote` and the new hash with
+`zig fetch`. It does not walk transitive dependencies or verify the whole
+dependency graph after an update.
 
 # Setup
 

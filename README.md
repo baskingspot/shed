@@ -5,7 +5,7 @@
   </picture>
 </h1>
 
-Keep Zig's local build caches per checkout, deduplicated, and collected.
+Keep Zig's local build caches per checkout and its dependency pins current.
 
 Zig never collects its local cache, and one shared `ZIG_LOCAL_CACHE_DIR` makes
 worktrees block each other on the same manifest file. shed gives each checkout
@@ -13,6 +13,12 @@ its own local cache under one managed root. It seeds a new worktree from a
 sibling of the same repository, hardlinks identical outputs through a content
 store, and removes caches whose checkout is gone, whose last build is old, or
 whose total passes a budget.
+
+A Zig dependency is a URL and a content hash, with no registry to list its
+releases. `shed outdated` checks every direct pin in `build.zig.zon` against
+the tags in its upstream repository. `shed update` rewrites a pin to a newer
+release or re-fetches a branch and updates its hash. A commit pin stays frozen
+unless you name a target.
 
 On Linux, shed also gives each build a private overlay view of Zig's global
 cache. Concurrent builds share compiled outputs without waiting on the build
@@ -24,6 +30,7 @@ their apparent size exceeds the budget and no build is using them.
 shed zig build
 shed status
 shed outdated
+shed update --dry-run
 shed gc --dry-run
 ```
 
@@ -33,7 +40,7 @@ shed gc --dry-run
 - [Global cache](https://baskingspot.dev/shed/#global-cache): on Linux, a private overlay shares compiled global-cache outputs and packages without shared manifest locks.
 - [Collection](https://baskingspot.dev/shed/#collection): `shed gc` removes caches whose checkout is gone, idle past the default 14-day window, or over the default 20 GiB budget, and resets global layers over an opt-in budget.
 - [Dedupe](https://baskingspot.dev/shed/#dedupe): `shed dedupe` hardlinks identical `o/` files across caches through `store/v1` and skips busy or incremental caches.
-- [Dependencies](https://baskingspot.dev/shed/#dependencies): `shed outdated` checks direct dependencies against upstream tags, and `shed update` moves tag pins or re-fetches branch pins in `build.zig.zon`.
+- [Dependencies](https://baskingspot.dev/shed/#dependencies): `shed outdated` compares direct `build.zig.zon` pins with upstream tags, and `shed update` moves tag pins or re-fetches branch pins and rewrites the URL and hash.
 - [Status](https://baskingspot.dev/shed/#status): `shed status` reports cache usage, global layer sizes, store size, and each managed checkout.
 - [Setup](https://baskingspot.dev/shed/#setup): `shed setup` links the `zig` shim and prints the `PATH` line; `SHED_ZIG` names the real compiler.
 
@@ -89,7 +96,7 @@ zig build install -Doptimize=ReleaseFast --prefix $HOME/.local
 
 ## Documentation
 
-- [The guide](https://baskingspot.dev/shed/): install, wrap a build, and run collection, dedupe, and status.
+- [The guide](https://baskingspot.dev/shed/): install, wrap a build, run collection, dedupe, and status, and check or update dependencies in `build.zig.zon`.
 - [The command reference](https://baskingspot.dev/shed/reference/): every command and option, as `shed help` and `shed help <command>` print them.
 - [The changelog](https://baskingspot.dev/shed/changelog/): the notes from each release.
 

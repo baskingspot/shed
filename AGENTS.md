@@ -4,8 +4,8 @@ Working notes for AI coding agents in baskingspot/shed.
 
 ## What this is
 
-Keep Zig's local build caches per checkout, deduplicated, and collected. shed
-is a program, not a library: releases ship binaries for Linux and macOS.
+Keep Zig's local build caches per checkout and its dependency pins current.
+shed is a program, not a library: releases ship binaries for Linux and macOS.
 
 A wrapper around `zig` that sets `ZIG_LOCAL_CACHE_DIR` to one cache per checkout
 under a managed root, leases each cache while a build runs, seeds a new checkout
@@ -13,6 +13,11 @@ from a sibling worktree, hardlinks duplicate outputs, and collects caches whose
 checkout is gone or idle. On Linux it also mounts a private overlay view of
 Zig's global cache under `global/v2`. `src/Store.zig` holds the layout and lock
 protocol; read its module doc before changing a lock or a rename.
+
+It also reads the nearest `build.zig.zon`. `shed outdated` compares direct
+pins with upstream tags, and `shed update` rewrites a tag or branch pin and its
+hash. `src/Manifest.zig`, `src/pins.zig`, and `src/deps.zig` hold the manifest
+reader, URL rules, and update logic.
 
 ## Environment
 
