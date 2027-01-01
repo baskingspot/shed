@@ -108,8 +108,22 @@ fn runZigFetch(
     return .{ .ok = try arena.dupe(u8, hash) };
 }
 
+pub const Progress = struct {
+    ctx: ?*anyopaque,
+    report_fn: *const fn (ctx: ?*anyopaque, label: []const u8) void,
+
+    pub const none: Progress = .{ .ctx = null, .report_fn = noop };
+
+    fn noop(_: ?*anyopaque, _: []const u8) void {}
+
+    pub fn report(self: Progress, label: []const u8) void {
+        self.report_fn(self.ctx, label);
+    }
+};
+
 const RefCache = struct {
     map: std.StringHashMapUnmanaged(RefsResult) = .empty,
+    progress: Progress,
 
     fn get(
         self: *RefCache,
@@ -117,8 +131,10 @@ const RefCache = struct {
         io: Io,
         backend: *const Backend,
         repo: []const u8,
+        label: []const u8,
     ) !RefsResult {
         if (self.map.get(repo)) |hit| return hit;
+        self.progress.report(label);
         const result = try backend.ls_remote(backend, arena, io, repo);
         try self.map.put(arena, repo, result);
         return result;
@@ -172,8 +188,9 @@ pub fn probe(
     backend: *const Backend,
     manifest_data: *const manifest.Manifest,
     rules: []const pins.Rule,
+    progress: Progress,
 ) !ProbeReport {
-    var cache: RefCache = .{};
+    var cache: RefCache = .{ .progress = progress };
     var rows: ArrayList(Row) = .empty;
     var updates: u32 = 0;
     var errors: u32 = 0;
@@ -220,7 +237,8 @@ fn probeOne(
         .unknown,
         null,
     );
-    const refs = switch (try cache.get(arena, io, backend, repo)) {
+    const label = try arena.print("checking {s}", .{pin.key});
+    const refs = switch (try cache.get(arena, io, backend, repo, label)) {
         .ok => |value| value,
         .failed => |message| return makeRow(pin, pin.kind, currentText(pin), "-", .failed, message),
     };
@@ -370,11 +388,12 @@ pub fn plan(
     backend: *const Backend,
     manifest_data: *const manifest.Manifest,
     rules: []const pins.Rule,
+    progress: Progress,
     requests: []const Request,
     cwd: []const u8,
     opts: Options,
 ) !Plan {
-    var cache: RefCache = .{};
+    var cache: RefCache = .{ .progress = progress };
     var changes: ArrayList(Change) = .empty;
     var notes: ArrayList(Note) = .empty;
     var errors: u32 = 0;
@@ -481,6 +500,7 @@ fn planOne(
         .target => |value| value,
     };
 
+    cache.progress.report(try arena.print("fetching {s} {s}", .{ pin.key, wanted.label }));
     const hash_result = try backend.fetch_hash(backend, arena, io, cwd, wanted.url);
     const new_hash = switch (hash_result) {
         .failed => |message| {
@@ -533,7 +553,8 @@ fn resolveExplicit(
         } };
     }
     const ref = stripRefPrefix(target);
-    const refs = switch (try cache.get(arena, io, backend, repo)) {
+    const label = try arena.print("checking {s}", .{pin.key});
+    const refs = switch (try cache.get(arena, io, backend, repo, label)) {
         .ok => |value| value,
         .failed => |message| return .{ .skip = .{ .outcome = .failed, .reason = message } },
     };
@@ -575,7 +596,8 @@ fn resolveDefault(
             .outcome = .failed,
             .reason = "no upstream repository",
         } };
-        const refs = switch (try cache.get(arena, io, backend, repo)) {
+        const label = try arena.print("checking {s}", .{pin.key});
+        const refs = switch (try cache.get(arena, io, backend, repo, label)) {
             .ok => |value| value,
             .failed => |message| return .{ .skip = .{ .outcome = .failed, .reason = message } },
         };
@@ -616,7 +638,8 @@ fn resolveTag(
         .outcome = .failed,
         .reason = "no upstream repository",
     } };
-    const refs = switch (try cache.get(arena, io, backend, repo)) {
+    const label = try arena.print("checking {s}", .{pin.key});
+    const refs = switch (try cache.get(arena, io, backend, repo, label)) {
         .ok => |value| value,
         .failed => |message| return .{ .skip = .{ .outcome = .failed, .reason = message } },
     };
@@ -717,7 +740,7 @@ test "probe reports tag updates, frozen commits, floating branches, and skipped 
         },
     };
     const backend = fake.backend();
-    const report = try probe(arena, io, &backend, &parsed, &pins.builtin_rules);
+    const report = try probe(arena, io, &backend, &parsed, &pins.builtin_rules, Progress.none);
     try testing.expectEqual(@as(usize, 6), report.rows.len);
     try testing.expectEqual(@as(u32, 2), report.updates);
     try testing.expectEqual(@as(u32, 0), report.errors);
@@ -769,7 +792,17 @@ test "plan updates compatible tags, ignores frozen commits, and writes the manif
     };
     const backend = fake.backend();
     const rules = pins.builtin_rules[0..];
-    const result = try plan(arena, io, &backend, &parsed, rules, &.{}, "/tmp/project", .{});
+    const result = try plan(
+        arena,
+        io,
+        &backend,
+        &parsed,
+        rules,
+        Progress.none,
+        &.{},
+        "/tmp/project",
+        .{},
+    );
     try testing.expectEqual(@as(u32, 0), result.errors);
     try testing.expectEqual(@as(usize, 1), result.changes.len);
     try testing.expectEqualStrings("cli", result.changes[0].key);
@@ -826,7 +859,17 @@ test "plan --latest crosses a compatibility boundary" {
     const backend = fake.backend();
     const rules = pins.builtin_rules[0..];
 
-    const held = try plan(arena, io, &backend, &parsed, rules, &.{}, "/tmp/project", .{});
+    const held = try plan(
+        arena,
+        io,
+        &backend,
+        &parsed,
+        rules,
+        Progress.none,
+        &.{},
+        "/tmp/project",
+        .{},
+    );
     try testing.expectEqual(@as(usize, 0), held.changes.len);
     try testing.expectEqual(@as(usize, 1), held.notes.len);
     try testing.expectEqual(Outcome.held, held.notes[0].outcome);
@@ -837,6 +880,7 @@ test "plan --latest crosses a compatibility boundary" {
         &backend,
         &parsed,
         rules,
+        Progress.none,
         &.{},
         "/tmp/project",
         .{ .latest = true },
@@ -889,6 +933,7 @@ test "an explicit ref pins a commit, tag, or branch" {
         &backend,
         &parsed,
         rules,
+        Progress.none,
         &.{.{ .key = "stdx", .target = "v0.12.0" }},
         "/tmp/project",
         .{},
@@ -904,6 +949,7 @@ test "an explicit ref pins a commit, tag, or branch" {
         &backend,
         &parsed,
         rules,
+        Progress.none,
         &.{.{ .key = "stdx", .target = "main" }},
         "/tmp/project",
         .{},
@@ -919,6 +965,7 @@ test "an explicit ref pins a commit, tag, or branch" {
         &backend,
         &parsed,
         rules,
+        Progress.none,
         &.{.{ .key = "stdx", .target = sha }},
         "/tmp/project",
         .{},
@@ -960,6 +1007,7 @@ test "a branch pin re-fetches the same URL and updates its hash" {
         &backend,
         &parsed,
         rules,
+        Progress.none,
         &.{.{ .key = "tool", .target = null }},
         "/tmp/project",
         .{},

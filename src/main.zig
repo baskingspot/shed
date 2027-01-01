@@ -26,6 +26,7 @@ const gc = @import("gc.zig");
 const global = @import("global.zig");
 const manifest = @import("Manifest.zig");
 const pins = @import("pins.zig");
+const Spinner = @import("Spinner.zig");
 const Store = @import("Store.zig");
 const tree = @import("tree.zig");
 const units = @import("units.zig");
@@ -1058,7 +1059,19 @@ fn runOutdated(ctx: Context, rest: []const []const u8, stdout: *Io.Writer, stder
     const manifest_data = (try loadManifestFor(ctx, "outdated", stderr)) orelse return 1;
     const rules = (try loadRulesFor(ctx, "outdated", stderr)) orelse return 1;
     const backend = deps.processBackend("");
-    const report = try deps.probe(ctx.arena, ctx.io, &backend, &manifest_data, rules);
+    const report = blk: {
+        var spinner: Spinner = try .init(ctx.arena, ctx.io, .stderr(), progressEnabled(ctx));
+        defer spinner.finish();
+        const progress: deps.Progress = .{ .ctx = &spinner, .report_fn = reportSpinner };
+        break :blk try deps.probe(
+            ctx.arena,
+            ctx.io,
+            &backend,
+            &manifest_data,
+            rules,
+            progress,
+        );
+    };
     if (report.rows.len == 0) {
         try stdout.writeAll("no dependencies in build.zig.zon\n");
         return 0;
@@ -1189,16 +1202,22 @@ fn runUpdate(ctx: Context, rest: []const []const u8, stdout: *Io.Writer, stderr:
     };
     const backend = deps.processBackend(zig);
     const project_dir = Io.Dir.path.dirname(manifest_data.path) orelse ctx.cwd;
-    const result = try deps.plan(
-        ctx.arena,
-        ctx.io,
-        &backend,
-        &manifest_data,
-        rules,
-        requests.items,
-        project_dir,
-        .{ .latest = latest },
-    );
+    const result = blk: {
+        var spinner: Spinner = try .init(ctx.arena, ctx.io, .stderr(), progressEnabled(ctx));
+        defer spinner.finish();
+        const progress: deps.Progress = .{ .ctx = &spinner, .report_fn = reportSpinner };
+        break :blk try deps.plan(
+            ctx.arena,
+            ctx.io,
+            &backend,
+            &manifest_data,
+            rules,
+            progress,
+            requests.items,
+            project_dir,
+            .{ .latest = latest },
+        );
+    };
 
     if (!dry_run and result.changes.len > 0) {
         var edits: ArrayList(manifest.Change) = .empty;
@@ -1259,6 +1278,20 @@ fn writeUpdateReport(
     if (result.changes.len == 0 and !named and !noted) {
         try stdout.writeAll("all dependencies are up to date\n");
     }
+}
+
+fn progressEnabled(ctx: Context) bool {
+    const tty = Io.File.stderr().isTty(ctx.io) catch return false;
+    if (!tty) return false;
+    if (ctx.env.get("TERM")) |term_name| {
+        if (mem.eql(u8, term_name, "dumb")) return false;
+    }
+    return true;
+}
+
+fn reportSpinner(raw: ?*anyopaque, label: []const u8) void {
+    const spinner: *Spinner = @ptrCast(@alignCast(raw.?));
+    spinner.setLabel(label);
 }
 
 fn loadManifestFor(ctx: Context, command: []const u8, stderr: *Io.Writer) !?manifest.Manifest {

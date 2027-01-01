@@ -7,7 +7,7 @@ All notable changes to shed are recorded here. The format follows
 
 ### Added
 
-- `shed outdated` lists each direct `build.zig.zon` dependency against upstream release tags. It reports tag, commit, branch, path, and unknown pins, and `--check` exits 1 when a newer release exists or a lookup fails.
+- `shed outdated` lists each direct `build.zig.zon` dependency against upstream release tags. It reports tag, commit, branch, path, and unknown pins, and `--check` exits 1 when a newer release exists or a lookup fails. A terminal shows a spinner on stderr while network lookups run; a pipe shows no progress output.
 - `shed update [dep[@ref]...]` moves tag pins to a compatible release, re-fetches branch pins, leaves commit pins frozen unless named, and updates `.url` and `.hash` in place. `--latest` crosses the compatibility guard, `--dry-run` prints the plan, and `dep@ref` pins an explicit tag, branch, or commit.
 - A vanity URL config file at `$SHED_CONFIG` or `$XDG_CONFIG_HOME/shed/config.zon` maps tag archive URLs to git repositories with `{name}`, `{repo}`, and `{version}` templates. `baskingspot.dev` and GitHub tag archives are built in.
 

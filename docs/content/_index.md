@@ -407,9 +407,11 @@ Each `.git` template expands the captured values to the repository that
 rule can override a built-in one. A URL that matches no rule is reported as
 `unknown`.
 
-The current check finds releases with `git ls-remote` and the new hash with
-`zig fetch`. It does not walk transitive dependencies or verify the whole
-dependency graph after an update.
+While a network lookup runs on a terminal, a one-line spinner reports what
+shed is checking or fetching on stderr. The spinner clears before the result
+prints. Piped output has no progress line. The current check finds releases
+with `git ls-remote` and the new hash with `zig fetch`. It does not walk
+transitive dependencies or verify the whole dependency graph after an update.
 
 # Setup
 
