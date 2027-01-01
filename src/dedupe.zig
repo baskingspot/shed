@@ -9,6 +9,7 @@
 
 const std = @import("std");
 const ArrayList = std.ArrayList;
+const atomic = std.atomic;
 const AutoHashMap = std.AutoHashMap;
 const Blake3 = std.crypto.hash.Blake3;
 const fmt = std.fmt;
@@ -19,6 +20,7 @@ const Allocator = mem.Allocator;
 const process = std.process;
 const Child = process.Child;
 const testing = std.testing;
+const Thread = std.Thread;
 
 const lease_test = @import("lease_test.zig");
 const Store = @import("Store.zig");
@@ -113,26 +115,34 @@ pub fn run(store: *Store, arena: Allocator, opts: Options) !Stats {
 
     stats.files_scanned = entries.items.len;
     const store_dir = try store.storeDir(arena);
-    var inode_hashes: AutoHashMap(u64, [32]u8) = .init(arena);
 
-    var start: usize = 0;
-    while (start < entries.items.len) {
-        var end = start + 1;
-        while (end < entries.items.len and
-            entries.items[end].size == entries.items[start].size) end += 1;
-        if (end - start >= 2) {
-            try dedupeSizeGroup(
-                store,
-                arena,
-                store_dir,
-                entries.items[start..end],
-                &inode_hashes,
-                opts,
-                &stats,
-            );
+    const entry_jobs = try arena.alloc(?usize, entries.items.len);
+    @memset(entry_jobs, null);
+    var groups: ArrayList(CandidateGroup) = .empty;
+    var jobs: ArrayList(HashJob) = .empty;
+    try collectHashJobs(arena, entries.items, entry_jobs, &groups, &jobs);
+
+    const digests = try arena.alloc(?[32]u8, jobs.items.len);
+    @memset(digests, null);
+    if (jobs.items.len > 0) {
+        try hashJobs(store.io, jobs.items, digests);
+        for (jobs.items, digests) |job, digest| {
+            if (digest == null) continue;
+            stats.files_hashed += 1;
+            stats.hashed_bytes +|= job.size;
         }
-        start = end;
     }
+    try linkCandidateGroups(
+        store,
+        arena,
+        store_dir,
+        entries.items,
+        entry_jobs,
+        groups.items,
+        digests,
+        opts,
+        &stats,
+    );
 
     const pruned = try store.pruneStore(arena, opts.dry_run);
     stats.store_files = pruned.files;
@@ -145,36 +155,128 @@ fn bySizeThenPath(_: void, a: Entry, b: Entry) bool {
     return mem.order(u8, a.path, b.path) == .lt;
 }
 
-fn dedupeSizeGroup(
+const CandidateGroup = struct {
+    start: usize,
+    end: usize,
+};
+
+const HashJob = struct {
+    path: []const u8,
+    size: u64,
+};
+
+const max_hash_workers = 32;
+const parallel_job_threshold = 8;
+
+fn collectHashJobs(
+    arena: Allocator,
+    entries: []const Entry,
+    entry_jobs: []?usize,
+    groups: *ArrayList(CandidateGroup),
+    jobs: *ArrayList(HashJob),
+) !void {
+    var group_inodes: AutoHashMap(u64, void) = .init(arena);
+    var inode_jobs: AutoHashMap(u64, usize) = .init(arena);
+    var start: usize = 0;
+    while (start < entries.len) {
+        var end = start + 1;
+        while (end < entries.len and entries[end].size == entries[start].size) end += 1;
+        if (end - start >= 2) {
+            group_inodes.clearRetainingCapacity();
+            for (entries[start..end]) |entry| try group_inodes.put(entry.inode, {});
+            // Every path in the group is already the same inode, so no link is possible.
+            if (group_inodes.count() >= 2) {
+                try groups.append(arena, .{ .start = start, .end = end });
+                inode_jobs.clearRetainingCapacity();
+                for (entries[start..end], start..) |entry, entry_index| {
+                    const gop = try inode_jobs.getOrPut(entry.inode);
+                    if (!gop.found_existing) {
+                        gop.value_ptr.* = jobs.items.len;
+                        try jobs.append(arena, .{ .path = entry.path, .size = entry.size });
+                    }
+                    entry_jobs[entry_index] = gop.value_ptr.*;
+                }
+            }
+        }
+        start = end;
+    }
+}
+
+const HashContext = struct {
+    io: Io,
+    jobs: []const HashJob,
+    digests: []?[32]u8,
+    next: atomic.Value(usize) = .init(0),
+
+    fn worker(self: *HashContext) void {
+        while (self.nextIndex()) |index| {
+            self.digests[index] = hashFile(self.io, self.jobs[index].path) catch null;
+        }
+    }
+
+    fn nextIndex(self: *HashContext) ?usize {
+        const index = self.next.fetchAdd(1, .monotonic);
+        return if (index < self.jobs.len) index else null;
+    }
+};
+
+fn hashJobs(io: Io, jobs: []const HashJob, digests: []?[32]u8) !void {
+    var context: HashContext = .{ .io = io, .jobs = jobs, .digests = digests };
+    const cpu_count = Thread.getCpuCount() catch 1;
+    const limit = @min(@max(cpu_count, 1), max_hash_workers);
+    const workers = @min(jobs.len, limit);
+    if (jobs.len >= parallel_job_threshold and workers > 1) {
+        var group: Io.Group = .init;
+        var started: usize = 0;
+        while (started < workers) {
+            group.concurrent(io, HashContext.worker, .{&context}) catch break;
+            started += 1;
+        }
+        if (started > 0) {
+            try group.await(io);
+            return;
+        }
+    }
+    context.worker();
+}
+
+fn linkCandidateGroups(
     store: *Store,
     arena: Allocator,
     store_dir: []const u8,
-    group: []const Entry,
-    inode_hashes: *AutoHashMap(u64, [32]u8),
+    entries: []const Entry,
+    entry_jobs: []const ?usize,
+    groups: []const CandidateGroup,
+    digests: []const ?[32]u8,
     opts: Options,
     stats: *Stats,
 ) !void {
-    inode_hashes.clearRetainingCapacity();
     var by_hash: AutoHashMap([32]u8, ArrayList(usize)) = .init(arena);
-
-    for (group, 0..) |entry, index| {
-        const digest = inode_hashes.get(entry.inode) orelse blk: {
-            const hashed = hashFile(store.io, entry.path) catch continue;
-            try inode_hashes.put(entry.inode, hashed);
-            stats.files_hashed += 1;
-            stats.hashed_bytes +|= entry.size;
-            break :blk hashed;
-        };
-        const gop = try by_hash.getOrPut(digest);
-        if (!gop.found_existing) gop.value_ptr.* = .empty;
-        try gop.value_ptr.append(arena, index);
-    }
-
-    var it = by_hash.iterator();
-    while (it.next()) |hash_entry| {
-        const list = hash_entry.value_ptr.items;
-        if (list.len < 2) continue;
-        try linkHashGroup(store, arena, store_dir, group, list, hash_entry.key_ptr.*, opts, stats);
+    for (groups) |candidate| {
+        const group = entries[candidate.start..candidate.end];
+        by_hash.clearRetainingCapacity();
+        for (0..group.len) |offset| {
+            const job_index = entry_jobs[candidate.start + offset] orelse continue;
+            const digest = digests[job_index] orelse continue;
+            const gop = try by_hash.getOrPut(digest);
+            if (!gop.found_existing) gop.value_ptr.* = .empty;
+            try gop.value_ptr.append(arena, offset);
+        }
+        var it = by_hash.iterator();
+        while (it.next()) |hash_entry| {
+            const list = hash_entry.value_ptr.items;
+            if (list.len < 2) continue;
+            try linkHashGroup(
+                store,
+                arena,
+                store_dir,
+                group,
+                list,
+                hash_entry.key_ptr.*,
+                opts,
+                stats,
+            );
+        }
     }
 }
 
@@ -356,6 +458,37 @@ test "dedupe dry run leaves files alone" {
     const stat_a = try Io.Dir.cwd().statFile(io, path_a, .{});
     const stat_b = try Io.Dir.cwd().statFile(io, path_b, .{});
     try testing.expect(stat_a.inode != stat_b.inode);
+}
+
+test "dedupe links duplicate outputs across many size groups" {
+    var arena_state: ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const io = testing.io;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    var store: Store = .init(arena, io, root);
+    try store.ensure();
+    const checkout = try Io.Dir.path.join(arena, &.{ root, "checkout" });
+    try Io.Dir.cwd().createDirPath(io, checkout);
+
+    for (0..16) |i| {
+        const key_a = try Store.keyFor(arena, try arena.print("/work/a-{d}", .{i}));
+        const key_b = try Store.keyFor(arena, try arena.print("/work/b-{d}", .{i}));
+        try writeRecord(&store, key_a, checkout);
+        try writeRecord(&store, key_b, checkout);
+        const payload = try arena.print("payload-{d:0>8}-padding", .{i});
+        const rel_a = try arena.print("o/aaaa/one-{d}", .{i});
+        const rel_b = try arena.print("o/bbbb/two-{d}", .{i});
+        _ = try writeCacheFile(&store, arena, key_a, rel_a, payload);
+        _ = try writeCacheFile(&store, arena, key_b, rel_b, payload);
+    }
+
+    const stats = try run(&store, arena, .{ .dry_run = true });
+    try testing.expectEqual(@as(u64, 16), stats.groups_linked);
+    try testing.expectEqual(@as(u64, 16), stats.files_linked);
 }
 
 test "dedupe skips a cache marked incremental" {
