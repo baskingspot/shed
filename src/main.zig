@@ -39,6 +39,7 @@ pub const version_text = build_options.version;
 const Command = enum {
     zig,
     gc,
+    rm,
     dedupe,
     status,
     outdated,
@@ -58,6 +59,7 @@ const help_text =
     \\  zig <args...>      Run zig with a managed per-checkout local cache
     \\  status             Show the cache root, layers, and managed checkouts
     \\  gc [options]       Remove caches whose checkout is gone, idle, or over budget
+    \\  rm <checkout>...   Remove checkout caches now
     \\  dedupe [options]   Hardlink identical outputs across caches
     \\  outdated [options] Check direct build.zig.zon pins for newer releases
     \\  update [dep...]    Update direct build.zig.zon pins and rewrite the file
@@ -106,17 +108,35 @@ const gc_help =
 ;
 
 const status_help =
-    \\Usage: shed status
+    \\Usage: shed status [options]
     \\
     \\Show worktree cache usage against the budget, apparent global layer,
     \\trash, and store sizes, the cache root, and one row per managed checkout
     \\cache. When SHED_GLOBAL_MAX_SIZE is set, also show global output and
     \\tool-layer use against that budget. States are live, idle (past the idle window),
     \\in use (a build holds its lease), gone (the checkout is missing), and no
-    \\record.
+    \\record. Rows sort by checkout path by default.
     \\
     \\Options:
+    \\  -S          Sort by size, largest first
+    \\  -t          Sort by last use, newest first
+    \\  -r          Reverse the sort order
     \\  -h, --help  Show this help
+    \\
+;
+
+const rm_help =
+    \\Usage: shed rm <checkout>... [options]
+    \\
+    \\Remove the managed caches for one or more checkouts now, without waiting
+    \\for the idle window or the size budget. Each checkout is the canonical path
+    \\of its build root. A cache with a live build is not removed. Each cache is
+    \\renamed into trash under its lease, then unreferenced store blobs are
+    \\pruned. Shell glob expansion works as with rm.
+    \\
+    \\Options:
+    \\  -n, --dry-run  Report what would be removed
+    \\  -h, --help     Show this help
     \\
 ;
 
@@ -301,6 +321,7 @@ pub fn runCli(
     return switch (command) {
         .zig => runWrap(ctx, rest, stderr),
         .gc => runGc(ctx, rest, stdout, stderr),
+        .rm => runRm(ctx, rest, stdout, stderr),
         .dedupe => runDedupe(ctx, rest, stdout, stderr),
         .status => runStatus(ctx, rest, stdout, stderr),
         .outdated => runOutdated(ctx, rest, stdout, stderr),
@@ -339,6 +360,7 @@ fn runHelp(argv: []const []const u8, stdout: *Io.Writer, stderr: *Io.Writer) !u8
     try stdout.writeAll(switch (command) {
         .zig => zig_help,
         .gc => gc_help,
+        .rm => rm_help,
         .dedupe => dedupe_help,
         .status => status_help,
         .outdated => outdated_help,
@@ -409,6 +431,105 @@ fn runGc(ctx: Context, rest: []const []const u8, stdout: *Io.Writer, stderr: *Io
     }
     try writeGcReport(stdout, opts, stats);
     return gcExitCode(stats.global);
+}
+
+const RemoveTarget = struct {
+    key: []const u8,
+    checkout: []const u8,
+};
+
+fn runRm(ctx: Context, rest: []const []const u8, stdout: *Io.Writer, stderr: *Io.Writer) !u8 {
+    var targets: ArrayList([]const u8) = .empty;
+    var dry_run = false;
+    var cursor: cli.Args = .fromSlice(rest);
+    while (cursor.next()) |tok| switch (tok) {
+        .positional => |value| {
+            try targets.append(ctx.arena, value);
+        },
+        .option => |opt| {
+            if (opt.isSwitch("dry-run", 'n')) {
+                dry_run = true;
+            } else if (opt.isSwitch("help", 'h')) {
+                try stdout.writeAll(rm_help);
+                return 0;
+            } else {
+                try stderr.print("shed rm: unknown option '{f}'\n", .{opt});
+                try printHint(stderr, "rm", "options");
+                return 1;
+            }
+        },
+    };
+
+    if (targets.items.len == 0) {
+        try stderr.writeAll("shed rm: missing checkout path\n");
+        try printHint(stderr, "rm", "usage");
+        return 1;
+    }
+
+    var store = try storeFor(ctx);
+    try store.ensure();
+    const sweep_lock = (try store.tryAcquireSweepLock(ctx.arena)) orelse {
+        try stderr.writeAll("shed rm: another collection is already running; try again later\n");
+        return 1;
+    };
+    defer store.unlockFile(sweep_lock);
+
+    var failed = false;
+    for (targets.items) |wanted| {
+        const found = (try findRemoveTarget(ctx, &store, wanted)) orelse {
+            try stderr.print("shed rm: no managed cache for '{s}'\n", .{wanted});
+            failed = true;
+            continue;
+        };
+        const result = try gc.removeOne(&store, ctx.arena, found.key, dry_run);
+        switch (result.outcome) {
+            .missing => {
+                try stderr.print("shed rm: no managed cache for '{s}'\n", .{found.checkout});
+                failed = true;
+            },
+            .busy => {
+                try stderr.print("shed rm: {s} is in use by a running build\n", .{found.checkout});
+                failed = true;
+            },
+            .removed, .would_remove => {
+                var size_buf: [32]u8 = undefined;
+                var size_writer: Io.Writer = .fixed(&size_buf);
+                try formatSize(&size_writer, result.bytes);
+                try stdout.print("{s: <12} {s: >10}  {s}\n", .{
+                    if (dry_run) "would remove" else "removed",
+                    size_writer.buffered(),
+                    found.checkout,
+                });
+                try writeStorePruneCounts(stdout, dry_run, result.store_files, result.store_bytes);
+            },
+        }
+    }
+    return if (failed) 1 else 0;
+}
+
+fn findRemoveTarget(ctx: Context, store: *Store, input: []const u8) !?RemoveTarget {
+    const raw = if (Io.Dir.path.isAbsolute(input))
+        try Io.Dir.path.resolveAlloc(ctx.arena, &.{input})
+    else
+        try Io.Dir.path.resolveAlloc(ctx.arena, &.{ ctx.cwd, input });
+    const canonical = Io.Dir.cwd().realPathFileAlloc(ctx.io, raw, ctx.arena) catch raw;
+    const key = try Store.keyFor(ctx.arena, canonical);
+    const entry = try store.entryDir(ctx.arena, key);
+    if (tree.exists(ctx.io, entry)) {
+        const checkout = if (store.readRecord(ctx.arena, key)) |rec| rec.checkout else canonical;
+        return .{ .key = key, .checkout = checkout };
+    }
+    const keys = try store.listKeys(ctx.arena);
+    for (keys) |candidate| {
+        const rec = store.readRecord(ctx.arena, candidate) orelse continue;
+        if (mem.eql(u8, rec.checkout, input) or
+            mem.eql(u8, rec.checkout, raw) or
+            mem.eql(u8, rec.checkout, canonical))
+        {
+            return .{ .key = candidate, .checkout = rec.checkout };
+        }
+    }
+    return null;
 }
 
 const GcArgs = union(enum) {
@@ -575,13 +696,17 @@ fn writeWorktreeResult(out: *Io.Writer, opts: gc.Options, stats: gc.Stats) !void
 }
 
 fn writeStorePruneResult(out: *Io.Writer, dry_run: bool, stats: gc.Stats) !void {
-    if (stats.store_files == 0) return;
+    try writeStorePruneCounts(out, dry_run, stats.store_files, stats.store_bytes);
+}
+
+fn writeStorePruneCounts(out: *Io.Writer, dry_run: bool, files: u64, bytes: u64) !void {
+    if (files == 0) return;
     try out.print("{s} {d} unreferenced store blob{s}, ", .{
         if (dry_run) "would prune" else "pruned",
-        stats.store_files,
-        if (stats.store_files == 1) "" else "s",
+        files,
+        if (files == 1) "" else "s",
     });
-    try formatSize(out, stats.store_bytes);
+    try formatSize(out, bytes);
     try out.writeByte('\n');
 }
 
@@ -769,12 +894,26 @@ const State = enum {
 const StatusRow = struct {
     key: []const u8,
     checkout: []const u8,
+    size_bytes: u64,
+    last_used_ns: i64,
     size_text: []const u8,
     age: []const u8,
     state: State,
 };
 
+const StatusSort = enum {
+    size,
+    last_used,
+    path,
+};
+
+const StatusOrder = struct {
+    mode: StatusSort = .path,
+    reverse: bool = false,
+};
+
 fn runStatus(ctx: Context, rest: []const []const u8, stdout: *Io.Writer, stderr: *Io.Writer) !u8 {
+    var order: StatusOrder = .{};
     var cursor: cli.Args = .fromSlice(rest);
     while (cursor.next()) |tok| switch (tok) {
         .positional => |value| {
@@ -783,13 +922,20 @@ fn runStatus(ctx: Context, rest: []const []const u8, stdout: *Io.Writer, stderr:
             return 1;
         },
         .option => |opt| {
-            if (opt.isSwitch("help", 'h')) {
+            if (opt.isShort('S')) {
+                order.mode = .size;
+            } else if (opt.isShort('t')) {
+                order.mode = .last_used;
+            } else if (opt.isShort('r')) {
+                order.reverse = true;
+            } else if (opt.isSwitch("help", 'h')) {
                 try stdout.writeAll(status_help);
                 return 0;
+            } else {
+                try stderr.print("shed status: unknown option '{f}'\n", .{opt});
+                try printHint(stderr, "status", "usage");
+                return 1;
             }
-            try stderr.print("shed status: unknown option '{f}'\n", .{opt});
-            try printHint(stderr, "status", "usage");
-            return 1;
         },
     };
 
@@ -801,7 +947,7 @@ fn runStatus(ctx: Context, rest: []const []const u8, stdout: *Io.Writer, stderr:
         var spinner: Spinner = try .init(ctx.arena, ctx.io, .stderr(), progressEnabled(ctx));
         defer spinner.finish();
         spinner.setLabel("measuring caches");
-        const snapshot = try collectStatus(ctx, &store, policy, now_ns);
+        const snapshot = try collectStatus(ctx, &store, policy, now_ns, order);
         spinner.setLabel("measuring global cache");
         const space = try measureSpace(ctx, &store);
         break :blk .{ .snapshot = snapshot, .space = space };
@@ -833,6 +979,7 @@ fn collectStatus(
     store: *Store,
     policy: wrap.Policy,
     now_ns: i64,
+    order: StatusOrder,
 ) !StatusSnapshot {
     const keys = try store.listKeys(ctx.arena);
     var rows: ArrayList(StatusRow) = .empty;
@@ -871,12 +1018,14 @@ fn collectStatus(
         try rows.append(ctx.arena, .{
             .key = key,
             .checkout = if (rec) |r| r.checkout else key,
+            .size_bytes = measured.bytes,
+            .last_used_ns = last_used,
             .size_text = try allocSize(ctx.arena, &row_writer, measured.bytes),
             .age = try allocAge(ctx.arena, &row_writer, now_ns, last_used),
             .state = state,
         });
     }
-    mem.sort(StatusRow, rows.items, {}, statusRowLessThan);
+    mem.sort(StatusRow, rows.items, order, statusRowLessThan);
     return .{ .rows = rows.items, .total = total, .incomplete = incomplete };
 }
 
@@ -944,9 +1093,21 @@ fn measureStatusSize(arena: Allocator, io: Io, path: []const u8) tree.StatusSize
     return tree.statusSize(arena, io, path) catch .{ .bytes = 0, .complete = false };
 }
 
-fn statusRowLessThan(_: void, a: StatusRow, b: StatusRow) bool {
-    const order = mem.order(u8, a.checkout, b.checkout);
-    if (order != .eq) return order == .lt;
+fn statusRowLessThan(order: StatusOrder, a: StatusRow, b: StatusRow) bool {
+    const cmp: std.math.Order = switch (order.mode) {
+        .size => std.math.order(a.size_bytes, b.size_bytes),
+        .last_used => std.math.order(a.last_used_ns, b.last_used_ns),
+        .path => mem.order(u8, a.checkout, b.checkout),
+    };
+    if (cmp != .eq) {
+        const descending = switch (order.mode) {
+            .size, .last_used => !order.reverse,
+            .path => order.reverse,
+        };
+        return if (descending) cmp == .gt else cmp == .lt;
+    }
+    const path_order = mem.order(u8, a.checkout, b.checkout);
+    if (path_order != .eq) return path_order == .lt;
     return mem.order(u8, a.key, b.key) == .lt;
 }
 
@@ -1905,6 +2066,307 @@ test "status puts state before checkout and distinguishes idle from in use" {
     try testing.expectEqual(@as(u8, 0), tty_code);
     try testing.expect(mem.find(u8, out_writer.buffered(), "\x1b[1m") != null);
     try testing.expect(mem.find(u8, out_writer.buffered(), "\x1b[") != null);
+}
+
+test "status sorts rows by size by default and supports sort modes" {
+    var arena_state: ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const io = testing.io;
+    const now_ns = wrap.wallNs(io);
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    const store_root = try Io.Dir.path.join(arena, &.{ root, "shed" });
+    var env: EnvironMap = .init(arena);
+    try env.put("SHED_CACHE_DIR", store_root);
+    try env.put("SHED_NO_GC", "1");
+
+    var store: Store = .init(arena, io, store_root);
+    try store.ensure();
+
+    const entries = [_]struct { name: []const u8, bytes: usize, age_ns: i64 }{
+        .{ .name = "alpha", .bytes = 3, .age_ns = 0 },
+        .{ .name = "bravo", .bytes = 1, .age_ns = 100 * 1_000_000_000 },
+        .{ .name = "charlie", .bytes = 5, .age_ns = 50 * 1_000_000_000 },
+    };
+    for (entries) |entry| {
+        const checkout = try Io.Dir.path.join(arena, &.{ root, entry.name });
+        try Io.Dir.cwd().createDirPath(io, checkout);
+        const key = try Store.keyFor(arena, checkout);
+        var lease = try store.acquireSharedLease(key);
+        lease.release();
+        try store.writeRecord(key, .{
+            .checkout = checkout,
+            .created_ns = 1,
+            .last_used_ns = now_ns - entry.age_ns,
+        });
+        const cache = try store.cacheDir(arena, key);
+        const payload = try arena.alloc(u8, entry.bytes);
+        @memset(payload, 'x');
+        try writeTestFile(arena, io, cache, "o/out", payload);
+    }
+
+    const Case = struct { args: []const []const u8, expected: []const []const u8 };
+    const cases = [_]Case{
+        .{
+            .args = &.{"status"},
+            .expected = &.{ "alpha", "bravo", "charlie" },
+        },
+        .{
+            .args = &.{ "status", "-S" },
+            .expected = &.{ "charlie", "alpha", "bravo" },
+        },
+        .{
+            .args = &.{ "status", "-t" },
+            .expected = &.{ "alpha", "charlie", "bravo" },
+        },
+        .{
+            .args = &.{ "status", "-S", "-r" },
+            .expected = &.{ "bravo", "alpha", "charlie" },
+        },
+        .{
+            .args = &.{ "status", "-t", "-r" },
+            .expected = &.{ "bravo", "charlie", "alpha" },
+        },
+    };
+    var out_buf: [8192]u8 = undefined;
+    var out_writer: Io.Writer = .fixed(&out_buf);
+    var err_buf: [1024]u8 = undefined;
+    var err_writer: Io.Writer = .fixed(&err_buf);
+    for (cases) |case| {
+        out_writer.end = 0;
+        err_writer.end = 0;
+        const code = try runCli(.{
+            .io = io,
+            .arena = arena,
+            .env = &env,
+            .cwd = root,
+            .self_exe = null,
+        }, "shed", case.args, &out_writer, &err_writer);
+        try testing.expectEqual(@as(u8, 0), code);
+        const rendered = out_writer.buffered();
+        var previous: usize = 0;
+        for (case.expected) |name| {
+            const pos = mem.find(u8, rendered, name) orelse
+                return error.TestUnexpectedResult;
+            try testing.expect(pos >= previous);
+            previous = pos;
+        }
+    }
+}
+
+test "rm removes one checkout cache and prunes its store blob" {
+    var arena_state: ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const io = testing.io;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    const store_root = try Io.Dir.path.join(arena, &.{ root, "shed" });
+    var env: EnvironMap = .init(arena);
+    try env.put("SHED_CACHE_DIR", store_root);
+    try env.put("SHED_NO_GC", "1");
+
+    var store: Store = .init(arena, io, store_root);
+    try store.ensure();
+
+    const keep_checkout = try Io.Dir.path.join(arena, &.{ root, "keep" });
+    const drop_checkout = try Io.Dir.path.join(arena, &.{ root, "drop" });
+    try Io.Dir.cwd().createDirPath(io, keep_checkout);
+    try Io.Dir.cwd().createDirPath(io, drop_checkout);
+    const keep_key = try Store.keyFor(arena, keep_checkout);
+    const drop_key = try Store.keyFor(arena, drop_checkout);
+    var lease = try store.acquireSharedLease(keep_key);
+    lease.release();
+    lease = try store.acquireSharedLease(drop_key);
+    lease.release();
+    try store.writeRecord(keep_key, .{
+        .checkout = keep_checkout,
+        .created_ns = 1,
+        .last_used_ns = 1,
+    });
+    try store.writeRecord(drop_key, .{
+        .checkout = drop_checkout,
+        .created_ns = 1,
+        .last_used_ns = 1,
+    });
+
+    const keep_cache = try store.cacheDir(arena, keep_key);
+    const drop_cache = try store.cacheDir(arena, drop_key);
+    try writeTestFile(arena, io, keep_cache, "o/out", "keep");
+    const store_dir = try store.storeDir(arena);
+    const blob = try Io.Dir.path.join(arena, &.{ store_dir, "aa", "blob" });
+    try writeTestFile(arena, io, store_dir, "aa/blob", "shared");
+    try Io.Dir.cwd().createDirPath(io, try Io.Dir.path.join(arena, &.{ drop_cache, "o" }));
+    const drop_out = try Io.Dir.path.join(arena, &.{ drop_cache, "o", "out" });
+    try Io.Dir.hardLink(Io.Dir.cwd(), blob, Io.Dir.cwd(), drop_out, io, .{});
+
+    var out_buf: [4096]u8 = undefined;
+    var out_writer: Io.Writer = .fixed(&out_buf);
+    var err_buf: [1024]u8 = undefined;
+    var err_writer: Io.Writer = .fixed(&err_buf);
+
+    const dry_code = try runCli(.{
+        .io = io,
+        .arena = arena,
+        .env = &env,
+        .cwd = root,
+        .self_exe = null,
+    }, "shed", &.{ "rm", "--dry-run", drop_checkout }, &out_writer, &err_writer);
+    try testing.expectEqual(@as(u8, 0), dry_code);
+    try testing.expectStringStartsWith(out_writer.buffered(), "would remove");
+    try testing.expect(tree.exists(io, try store.entryDir(arena, drop_key)));
+    try testing.expect(tree.exists(io, blob));
+
+    out_writer.end = 0;
+    err_writer.end = 0;
+    const code = try runCli(.{
+        .io = io,
+        .arena = arena,
+        .env = &env,
+        .cwd = root,
+        .self_exe = null,
+    }, "shed", &.{ "rm", drop_checkout }, &out_writer, &err_writer);
+    try testing.expectEqual(@as(u8, 0), code);
+    try testing.expectStringStartsWith(out_writer.buffered(), "removed");
+    try testing.expect(mem.find(
+        u8,
+        out_writer.buffered(),
+        "pruned 1 unreferenced store blob",
+    ) != null);
+    try testing.expect(!tree.exists(io, try store.entryDir(arena, drop_key)));
+    try testing.expect(!tree.exists(io, blob));
+    try testing.expect(tree.exists(io, try store.entryDir(arena, keep_key)));
+    try testing.expect(tree.exists(io, keep_checkout));
+}
+
+test "rm removes multiple checkouts and continues past a missing one" {
+    var arena_state: ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const io = testing.io;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    const store_root = try Io.Dir.path.join(arena, &.{ root, "shed" });
+    var env: EnvironMap = .init(arena);
+    try env.put("SHED_CACHE_DIR", store_root);
+    try env.put("SHED_NO_GC", "1");
+
+    var store: Store = .init(arena, io, store_root);
+    try store.ensure();
+
+    const names = [_][]const u8{ "foo", "bar", "baz" };
+    var checkouts: [names.len][]const u8 = undefined;
+    var keys: [names.len][]const u8 = undefined;
+    for (names, 0..) |name, i| {
+        const checkout = try Io.Dir.path.join(arena, &.{ root, name });
+        try Io.Dir.cwd().createDirPath(io, checkout);
+        const key = try Store.keyFor(arena, checkout);
+        var lease = try store.acquireSharedLease(key);
+        lease.release();
+        try store.writeRecord(key, .{
+            .checkout = checkout,
+            .created_ns = 1,
+            .last_used_ns = 1,
+        });
+        checkouts[i] = checkout;
+        keys[i] = key;
+    }
+
+    var out_buf: [4096]u8 = undefined;
+    var out_writer: Io.Writer = .fixed(&out_buf);
+    var err_buf: [1024]u8 = undefined;
+    var err_writer: Io.Writer = .fixed(&err_buf);
+    const first_code = try runCli(.{
+        .io = io,
+        .arena = arena,
+        .env = &env,
+        .cwd = root,
+        .self_exe = null,
+    }, "shed", &.{ "rm", checkouts[0], checkouts[1] }, &out_writer, &err_writer);
+    try testing.expectEqual(@as(u8, 0), first_code);
+    try testing.expect(mem.find(u8, out_writer.buffered(), checkouts[0]) != null);
+    try testing.expect(mem.find(u8, out_writer.buffered(), checkouts[1]) != null);
+    try testing.expect(!tree.exists(io, try store.entryDir(arena, keys[0])));
+    try testing.expect(!tree.exists(io, try store.entryDir(arena, keys[1])));
+    try testing.expect(tree.exists(io, try store.entryDir(arena, keys[2])));
+
+    out_writer.end = 0;
+    err_writer.end = 0;
+    const missing = try Io.Dir.path.join(arena, &.{ root, "missing" });
+    const mixed_code = try runCli(.{
+        .io = io,
+        .arena = arena,
+        .env = &env,
+        .cwd = root,
+        .self_exe = null,
+    }, "shed", &.{ "rm", missing, checkouts[2] }, &out_writer, &err_writer);
+    try testing.expectEqual(@as(u8, 1), mixed_code);
+    try testing.expect(mem.find(u8, err_writer.buffered(), "no managed cache") != null);
+    try testing.expect(mem.find(u8, out_writer.buffered(), checkouts[2]) != null);
+    try testing.expect(!tree.exists(io, try store.entryDir(arena, keys[2])));
+}
+
+test "rm refuses a busy cache and an unknown checkout" {
+    var arena_state: ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const io = testing.io;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    const store_root = try Io.Dir.path.join(arena, &.{ root, "shed" });
+    var env: EnvironMap = .init(arena);
+    try env.put("SHED_CACHE_DIR", store_root);
+    try env.put("SHED_NO_GC", "1");
+
+    var store: Store = .init(arena, io, store_root);
+    try store.ensure();
+
+    const busy_checkout = try Io.Dir.path.join(arena, &.{ root, "busy" });
+    try Io.Dir.cwd().createDirPath(io, busy_checkout);
+    const busy_key = try Store.keyFor(arena, busy_checkout);
+    var busy_lease = try store.acquireSharedLease(busy_key);
+    defer busy_lease.release();
+    try store.writeRecord(busy_key, .{
+        .checkout = busy_checkout,
+        .created_ns = 1,
+        .last_used_ns = 1,
+    });
+
+    var out_buf: [4096]u8 = undefined;
+    var out_writer: Io.Writer = .fixed(&out_buf);
+    var err_buf: [1024]u8 = undefined;
+    var err_writer: Io.Writer = .fixed(&err_buf);
+    const busy_code = try runCli(.{
+        .io = io,
+        .arena = arena,
+        .env = &env,
+        .cwd = root,
+        .self_exe = null,
+    }, "shed", &.{ "rm", busy_checkout }, &out_writer, &err_writer);
+    try testing.expectEqual(@as(u8, 1), busy_code);
+    try testing.expect(mem.find(u8, err_writer.buffered(), "is in use by a running build") != null);
+    try testing.expect(tree.exists(io, try store.entryDir(arena, busy_key)));
+
+    err_writer.end = 0;
+    const missing = try Io.Dir.path.join(arena, &.{ root, "missing" });
+    const missing_code = try runCli(.{
+        .io = io,
+        .arena = arena,
+        .env = &env,
+        .cwd = root,
+        .self_exe = null,
+    }, "shed", &.{ "rm", missing }, &out_writer, &err_writer);
+    try testing.expectEqual(@as(u8, 1), missing_code);
+    try testing.expect(mem.find(u8, err_writer.buffered(), "no managed cache") != null);
 }
 
 test "global result lines report aggregate state and reason" {

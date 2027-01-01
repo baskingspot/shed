@@ -25,7 +25,7 @@ their apparent size exceeds the budget and no build is using them.
 
 - [Local caches](#local-caches): `shed zig` sets `ZIG_LOCAL_CACHE_DIR` per checkout, seeds a new worktree from a sibling, and holds a shared lease for the build.
 - [Global cache](#global-cache): on Linux, a private overlay shares compiled global-cache outputs and packages without shared manifest locks.
-- [Collection](#collection): `shed gc` removes caches whose checkout is gone, idle past the default 14-day window, or over the default 20 GiB budget, and resets global layers over an opt-in budget.
+- [Collection](#collection): `shed gc` removes caches whose checkout is gone, idle past the default 14-day window, or over the default 20 GiB budget, `shed rm` removes checkout caches now, and global layers reset over an opt-in budget.
 - [Dedupe](#dedupe): `shed dedupe` hardlinks identical `o/` files across caches through `store/v1` and skips busy or incremental caches.
 - [Dependencies](#dependencies): `shed outdated` compares direct `build.zig.zon` pins with upstream tags, and `shed update` moves tag pins or re-fetches branch pins and rewrites the URL and hash.
 - [Status](#status): `shed status` reports cache usage, global layer sizes, store size, and each managed checkout.
@@ -214,6 +214,21 @@ digest, so a partial cache would hit and then fail at install with
 A real run removes pending trash and prunes `store/v1` blobs that no cache
 links to. `--dry-run` (`-n`) reports planned removals, stale runs, trash, store
 pruning, and global resets without deleting or resetting anything.
+
+## Remove caches now
+
+`shed rm <checkout>...` removes managed checkout caches without waiting for
+the idle window or the size budget. Each checkout is the canonical path of its
+build root, and the shell expands globs before shed sees them. Each cache takes
+its lease exclusively, skips a cache with a live build, renames into trash, and
+prunes unreferenced `store/v1` blobs. `--dry-run` (`-n`) reports the sizes
+without changing anything. An unknown or busy target reports an error and
+leaves the remaining targets to run.
+
+```sh
+shed rm /home/you/src/old-worktree
+shed rm /home/you/src/{foo,bar}
+```
 
 ## Set a global budget
 
@@ -416,10 +431,11 @@ bytes, and `(incomplete)` marks one that could not be fully measured.
 
 A cache row has state `live`, `idle` (older than the idle window), `in use`
 (a build holds its lease), `gone` (the checkout directory is missing), or
-`no record` (the cache has no valid `record.json`). Rows sort by checkout path.
-`no managed caches` replaces the table when none exist. Output to a pipe is
-plain. A terminal colors states according to `NO_COLOR`, `CLICOLOR_FORCE`, and
-`TERM`.
+`no record` (the cache has no valid `record.json`). Rows sort by checkout path
+by default. `-S` sorts by size, largest first, `-t` sorts by last use, newest
+first, and `-r` reverses the order. `no managed caches` replaces the table when
+none exist. Output to a pipe is plain. A terminal colors states according to
+`NO_COLOR`, `CLICOLOR_FORCE`, and `TERM`.
 
 # Setup
 

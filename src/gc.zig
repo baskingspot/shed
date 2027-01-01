@@ -270,10 +270,11 @@ pub fn collect(store: *Store, arena: Allocator, opts: Options, now_ns: i64) !Sta
     stats.remaining_count -= stats.removals.len;
     stats.remaining_bytes = total_bytes -| stats.removed_bytes;
 
-    const pruned = if (opts.dry_run)
-        try pruneStoreDryRun(store, arena, stats.removals)
-    else
-        try store.pruneStore(arena, false);
+    const pruned = if (opts.dry_run) blk: {
+        const removed_keys = try arena.alloc([]const u8, stats.removals.len);
+        for (stats.removals, 0..) |removal, i| removed_keys[i] = removal.key;
+        break :blk try pruneStoreDryRun(store, arena, removed_keys);
+    } else try store.pruneStore(arena, false);
     stats.store_files = pruned.files;
     stats.store_bytes = pruned.bytes;
 
@@ -296,6 +297,105 @@ fn oldestFirst(entries: []const Entry, a: usize, b: usize) bool {
         return entries[a].last_used_ns < entries[b].last_used_ns;
     }
     return mem.order(u8, entries[a].key, entries[b].key) == .lt;
+}
+
+pub const RemoveOutcome = enum {
+    removed,
+    would_remove,
+    busy,
+    missing,
+};
+
+pub const SingleRemoval = struct {
+    outcome: RemoveOutcome,
+    bytes: u64,
+    store_files: u64,
+    store_bytes: u64,
+};
+
+/// Remove one checkout cache by key under the same lease and coordination
+/// protocol as collection. The caller holds the sweep lock.
+pub fn removeOne(store: *Store, arena: Allocator, key: []const u8, dry_run: bool) !SingleRemoval {
+    const dir = try store.entryDir(arena, key);
+    const cache = try store.cacheDir(arena, key);
+    const bytes = tree.size(arena, store.io, cache) catch 0;
+    const worktrees = try store.worktreesDir(arena);
+    const trash_dir = try Io.Dir.path.join(arena, &.{ worktrees, Store.trash_dir_name });
+
+    var trash_path: ?[]const u8 = null;
+    {
+        const coord = try store.lockCoordination();
+        defer store.unlockFile(coord);
+
+        const lease_file_path = try Io.Dir.path.join(arena, &.{ dir, Store.lease_name });
+        const lease_file = Io.Dir.cwd().createFile(store.io, lease_file_path, .{
+            .read = true,
+            .truncate = false,
+        }) catch |err| switch (err) {
+            error.FileNotFound => return .{
+                .outcome = .missing,
+                .bytes = 0,
+                .store_files = 0,
+                .store_bytes = 0,
+            },
+            else => return err,
+        };
+        const locked = lease_file.tryLock(store.io, .exclusive) catch |err| {
+            lease_file.close(store.io);
+            return err;
+        };
+        if (!locked) {
+            lease_file.close(store.io);
+            return .{
+                .outcome = .busy,
+                .bytes = bytes,
+                .store_files = 0,
+                .store_bytes = 0,
+            };
+        }
+
+        if (dry_run) {
+            lease_file.unlock(store.io);
+            lease_file.close(store.io);
+        } else {
+            try Io.Dir.cwd().createDirPath(store.io, trash_dir);
+            const path = try uniqueTrashPath(arena, store.io, trash_dir, key);
+            Io.Dir.renameAbsolute(dir, path, store.io) catch |err| {
+                lease_file.unlock(store.io);
+                lease_file.close(store.io);
+                return switch (err) {
+                    error.FileNotFound => .{
+                        .outcome = .missing,
+                        .bytes = 0,
+                        .store_files = 0,
+                        .store_bytes = 0,
+                    },
+                    else => err,
+                };
+            };
+            lease_file.unlock(store.io);
+            lease_file.close(store.io);
+            trash_path = path;
+        }
+    }
+
+    if (trash_path) |path| {
+        Io.Dir.cwd().deleteTree(store.io, path) catch |err| {
+            log.debug("trash entry {s} was not removed: {t}", .{ path, err });
+        };
+    }
+
+    const keys = [_][]const u8{key};
+    const pruned = if (dry_run)
+        try pruneStoreDryRun(store, arena, &keys)
+    else
+        try store.pruneStore(arena, false);
+    return .{
+        .outcome = if (dry_run) .would_remove else .removed,
+        .bytes = bytes,
+        .store_files = pruned.files,
+        .store_bytes = pruned.bytes,
+    };
 }
 
 fn uniqueTrashPath(arena: Allocator, io: Io, trash_dir: []const u8, key: []const u8) ![]const u8 {
@@ -353,9 +453,9 @@ fn trashEntrySize(arena: Allocator, io: Io, path: []const u8) !tree.StatusSize {
 fn pruneStoreDryRun(
     store: *Store,
     arena: Allocator,
-    removals: []const Removal,
+    removed_keys: []const []const u8,
 ) !Store.PruneStats {
-    const removed_links = try removedLinks(store, arena, removals);
+    const removed_links = try removedLinks(store, arena, removed_keys);
     const store_dir = try store.storeDir(arena);
     var dir = Io.Dir.cwd().openDir(
         store.io,
@@ -386,11 +486,11 @@ fn pruneStoreDryRun(
 fn removedLinks(
     store: *Store,
     arena: Allocator,
-    removals: []const Removal,
+    removed_keys: []const []const u8,
 ) !AutoHashMap(u64, u64) {
     var links: AutoHashMap(u64, u64) = .init(arena);
-    for (removals) |removal| {
-        const cache = try store.cacheDir(arena, removal.key);
+    for (removed_keys) |key| {
+        const cache = try store.cacheDir(arena, key);
         try countCacheLinks(store, arena, cache, &links);
     }
     return links;

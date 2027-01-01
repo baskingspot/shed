@@ -5,6 +5,11 @@ All notable changes to shed are recorded here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- `shed rm <checkout>...` removes one or more checkout caches now, without waiting for the idle window or the budget. Each cache takes its lease, skips a cache with a live build, and prunes unreferenced store blobs. Shell glob expansion works as with rm.
+- `shed status -S` sorts rows by size, largest first, `-t` sorts by last use, newest first, and `-r` reverses the order.
+
 ## [0.2.1] - 2027-01-01
 
 ### Changed

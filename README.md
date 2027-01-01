@@ -38,10 +38,10 @@ shed gc --dry-run
 
 - [Local caches](https://baskingspot.dev/shed/#local-caches): `shed zig` sets `ZIG_LOCAL_CACHE_DIR` per checkout, seeds a new worktree from a sibling, and holds a shared lease for the build.
 - [Global cache](https://baskingspot.dev/shed/#global-cache): on Linux, a private overlay shares compiled global-cache outputs and packages without shared manifest locks.
-- [Collection](https://baskingspot.dev/shed/#collection): `shed gc` removes caches whose checkout is gone, idle past the default 14-day window, or over the default 20 GiB budget, and resets global layers over an opt-in budget.
+- [Collection](https://baskingspot.dev/shed/#collection): `shed gc` removes caches whose checkout is gone, idle past the default 14-day window, or over the default 20 GiB budget, `shed rm` removes checkout caches now, and global layers reset over an opt-in budget.
 - [Dedupe](https://baskingspot.dev/shed/#dedupe): `shed dedupe` hardlinks identical `o/` files across caches through `store/v1` and skips busy or incremental caches.
 - [Dependencies](https://baskingspot.dev/shed/#dependencies): `shed outdated` compares direct `build.zig.zon` pins with upstream tags, and `shed update` moves tag pins or re-fetches branch pins and rewrites the URL and hash.
-- [Status](https://baskingspot.dev/shed/#status): `shed status` reports cache usage, global layer sizes, store size, and each managed checkout.
+- [Status](https://baskingspot.dev/shed/#status): `shed status` reports cache usage, global layer sizes, store size, and each managed checkout, sorted by path, size, or last use.
 - [Setup](https://baskingspot.dev/shed/#setup): `shed setup` links the `zig` shim and prints the `PATH` line; `SHED_ZIG` names the real compiler.
 
 Not implemented:
