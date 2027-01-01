@@ -23,6 +23,7 @@ their apparent size exceeds the budget and no build is using them.
 ```sh
 shed zig build
 shed status
+shed outdated
 shed gc --dry-run
 ```
 
@@ -32,6 +33,7 @@ shed gc --dry-run
 - [Global cache](https://baskingspot.dev/shed/#global-cache): on Linux, a private overlay shares compiled global-cache outputs and packages without shared manifest locks.
 - [Collection](https://baskingspot.dev/shed/#collection): `shed gc` removes caches whose checkout is gone, idle past the default 14-day window, or over the default 20 GiB budget, and resets global layers over an opt-in budget.
 - [Dedupe](https://baskingspot.dev/shed/#dedupe): `shed dedupe` hardlinks identical `o/` files across caches through `store/v1` and skips busy or incremental caches.
+- [Dependencies](https://baskingspot.dev/shed/#dependencies): `shed outdated` checks direct dependencies against upstream tags, and `shed update` moves tag pins or re-fetches branch pins in `build.zig.zon`.
 - [Status](https://baskingspot.dev/shed/#status): `shed status` reports cache usage, global layer sizes, store size, and each managed checkout.
 - [Setup](https://baskingspot.dev/shed/#setup): `shed setup` links the `zig` shim and prints the `PATH` line; `SHED_ZIG` names the real compiler.
 
@@ -44,6 +46,9 @@ Not implemented:
 - Migration or collection of `global/v1`, or reads of `~/.cache/zig` while the overlay is active: `global/v2` starts empty, so a package already in `~/.cache/zig` downloads again.
 - Shared ZIR (`z/`) or an incremental cache from a `build.zig` that sets `compile.incremental = true`: shed sees only `-fincremental` and `--incremental` on the command line; run that project with `SHED_DISABLE=1`.
 - A managed local cache path from `shed zig env`: it runs without a checkout lease and reports the overlay's global cache path when active.
+- Transitive dependency updates: `shed update` edits only the direct pins in the nearest `build.zig.zon`. It does not resolve the whole dependency graph.
+- Branch drift in `shed outdated`: branch pins show as floating. `shed update` re-fetches the branch and compares the content hash.
+- Version metadata beyond git tags: a commit pin stays frozen, and an opaque tarball URL with no mapping has no upstream to check.
 
 ## Install
 

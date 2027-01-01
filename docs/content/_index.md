@@ -21,6 +21,7 @@ their apparent size exceeds the budget and no build is using them.
 - [Global cache](#global-cache): on Linux, a private overlay shares compiled global-cache outputs and packages without shared manifest locks.
 - [Collection](#collection): `shed gc` removes caches whose checkout is gone, idle past the default 14-day window, or over the default 20 GiB budget, and resets global layers over an opt-in budget.
 - [Dedupe](#dedupe): `shed dedupe` hardlinks identical `o/` files across caches through `store/v1` and skips busy or incremental caches.
+- [Dependencies](#dependencies): `shed outdated` checks direct dependencies against upstream tags, and `shed update` moves tag pins or re-fetches branch pins in `build.zig.zon`.
 - [Status](#status): `shed status` reports cache usage, global layer sizes, store size, and each managed checkout.
 - [Setup](#setup): `shed setup` links the `zig` shim and prints the `PATH` line; `SHED_ZIG` names the real compiler.
 - [Limits](#limits): what collection does not touch, where the global overlay does not run, and which caches stay private.
@@ -317,6 +318,99 @@ A cache row has state `live`, `idle` (older than the idle window), `in use`
 plain. A terminal colors states according to `NO_COLOR`, `CLICOLOR_FORCE`, and
 `TERM`.
 
+# Dependencies
+
+`shed outdated` and `shed update` operate on the direct dependencies in the
+nearest `build.zig.zon` above the current directory. There is no package
+registry to query. A pin is resolved through its URL: a `git+` URL names its
+own repository, a tag archive URL is mapped to a repository by a rule, and an
+opaque tarball URL with no rule has no upstream.
+
+Each dependency has a pin kind:
+
+- `tag`: the URL names a release tag, such as `https://baskingspot.dev/stdx/v0.11.0.tar.gz` or a GitHub tag archive. shed compares it with the upstream tags.
+- `commit`: a `git+` URL ends in a 40-character commit hash. The pin is frozen and never moves on its own.
+- `branch`: a `git+` URL names a branch or has no fragment, so it follows a moving ref. The manifest hash pins the content that was fetched.
+- `path`: a local `.path` dependency, or a URL with no known upstream. Both are reported and skipped.
+
+## Check for updates
+
+`shed outdated` prints one row per direct dependency with its pin kind,
+current value, newest release, and status. `current` means no newer release.
+`update` means a newer compatible release exists. `newer` means the newest
+release crosses the compatibility guard. `frozen` marks a commit pin, and
+`floating` marks a branch pin. `--check` exits 1 when a newer release exists or
+a lookup fails.
+
+```console
+$ shed outdated
+name      pin  current  latest   status
+cli       tag  v0.4.0   v0.4.0   current
+stdx      tag  v0.11.0  v0.12.0  newer
+tool      tag  v1.2.0   v1.3.0   update
+local     path -        -        path
+mystery   unknown -     -        unknown
+```
+
+Tag pins compare against stable `vX.Y.Z` or `X.Y.Z` tags. Prerelease tags are
+ignored unless named with `@`. A commit pin has no candidate. A branch pin is
+reported as floating; `shed update` re-fetches it to detect a new hash.
+
+## Move pins
+
+`shed update` rewrites `.url` and `.hash` in `build.zig.zon` and leaves comments
+and layout intact. It computes each new hash with the real `zig fetch`. It does
+not commit, and `--dry-run` prints the plan without writing the manifest.
+
+With no arguments, `shed update` considers every direct dependency:
+
+- A tag pin moves to the newest compatible release. The guard keeps the same major for `1.0` and above, and the same minor for `0.x`. `--latest` crosses the guard. If the newest release is outside the guard and a newer compatible release exists, the update takes the compatible one.
+- A commit pin stays put. Name it with a ref to move it.
+- A branch pin re-fetches the same URL and updates the hash when the content changed.
+- A path or unknown pin is skipped.
+
+Name one or more dependencies to narrow the update. `dep@ref` pins an explicit
+release tag, branch, or 40-character commit:
+
+```sh
+shed update stdx
+shed update stdx --latest
+shed update stdx@v0.12.0
+shed update tool@main
+shed update tool@0123456789abcdef0123456789abcdef01234567
+shed update --dry-run
+```
+
+## Vanity URL mappings
+
+Zig locks a tarball URL to a content hash, so a vanity URL needs a mapping to
+the repository that holds its tags. `baskingspot.dev` and GitHub tag archive
+URLs are built in. A `git+` URL already names its repository.
+
+Add other sources to a config file at `$SHED_CONFIG`, else
+`$XDG_CONFIG_HOME/shed/config.zon`, else `~/.config/shed/config.zon`:
+
+```zon
+.{
+    .vanity = .{
+        .{
+            .url = "https://pkg.example.com/{name}/{version}.tar.gz",
+            .git = "https://git.example.com/team/{name}",
+        },
+    },
+}
+```
+
+Each `.url` template needs `{version}` and may use `{name}` and `{repo}`.
+Each `.git` template expands the captured values to the repository that
+`git ls-remote` queries. Config rules run before built-in rules, so a local
+rule can override a built-in one. A URL that matches no rule is reported as
+`unknown`.
+
+The current check finds releases with `git ls-remote` and the new hash with
+`zig fetch`. It does not walk transitive dependencies or verify the whole
+dependency graph after an update.
+
 # Setup
 
 `shed setup` creates `$SHED_CACHE_DIR/bin/zig` as a symlink to the shed
@@ -368,3 +462,8 @@ runs the real `zig` without the wrapper.
 - shed supports Linux and macOS and ships `linux-x64`, `linux-arm64`, and
   `macos-arm64` releases. The cache layout follows Zig 0.17.1. Reported sizes
   are apparent bytes, so hardlinks and reflinks never promise reclaimed space.
+- Dependency checks need `git` on `PATH` for `git ls-remote`, and `shed update`
+  needs the real `zig` for `zig fetch`. `shed outdated` does not fetch branch
+  pins: it reports them as floating. `shed update` does not walk the transitive
+  dependency graph, so a tag move that splits a package fingerprint in that
+  graph is still left to Zig to reject.

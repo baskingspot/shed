@@ -62,6 +62,8 @@ pub fn build(b: *Build) void {
         "status",
         "gc",
         "dedupe",
+        "outdated",
+        "update",
         "setup",
         "version",
         "help",

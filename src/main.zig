@@ -21,8 +21,11 @@ const stdio = stdx.stdio;
 const term = stdx.term;
 
 const dedupe = @import("dedupe.zig");
+const deps = @import("deps.zig");
 const gc = @import("gc.zig");
 const global = @import("global.zig");
+const manifest = @import("Manifest.zig");
+const pins = @import("pins.zig");
 const Store = @import("Store.zig");
 const tree = @import("tree.zig");
 const units = @import("units.zig");
@@ -37,6 +40,8 @@ const Command = enum {
     gc,
     dedupe,
     status,
+    outdated,
+    update,
     setup,
     version,
     help,
@@ -53,6 +58,8 @@ const help_text =
     \\  status             Show the cache root, layers, and managed checkouts
     \\  gc [options]       Remove caches whose checkout is gone, idle, or over budget
     \\  dedupe [options]   Hardlink identical outputs across caches
+    \\  outdated [options] Check direct dependencies for newer releases
+    \\  update [dep...]    Update direct dependencies and write build.zig.zon
     \\  setup              Link the zig shim and print PATH instructions
     \\  version            Print the version
     \\  help [command]     Show this text, or help for one command
@@ -70,6 +77,7 @@ const help_text =
     \\  SHED_GLOBAL_MAX_SIZE   Global outputs and tools budget (default 0; disabled)
     \\  SHED_GC_INTERVAL       Minimum time between automatic sweeps (default 1h)
     \\  SHED_GLOBAL_CACHE=off  Use the shared global cache without the per-build overlay
+    \\  SHED_CONFIG            Vanity URL mapping file (see `shed help outdated`)
     \\
     \\Run `shed help <command>` for command options.
     \\
@@ -120,6 +128,43 @@ const dedupe_help =
     \\
     \\Options:
     \\  -n, --dry-run  Report what would be linked
+    \\  -h, --help     Show this help
+    \\
+;
+
+const outdated_help =
+    \\Usage: shed outdated [options]
+    \\
+    \\Check every direct dependency in build.zig.zon against its upstream
+    \\release tags. A tag pin reports a newer release. A commit pin is frozen.
+    \\A branch pin is floating and is checked by `shed update`. A path
+    \\dependency and a URL with no known upstream are reported and left alone.
+    \\
+    \\Options:
+    \\      --check   Exit 1 when a newer release exists or a lookup fails
+    \\  -h, --help    Show this help
+    \\
+    \\Vanity URL mappings come from $SHED_CONFIG, else
+    \\$XDG_CONFIG_HOME/shed/config.zon, else ~/.config/shed/config.zon. Each
+    \\.vanity entry has .url and .git templates with {name}, {repo}, and
+    \\{version}. baskingspot.dev and GitHub tag archives are built in.
+    \\
+;
+
+const update_help =
+    \\Usage: shed update [dep[@ref]...] [options]
+    \\
+    \\Move direct dependencies to newer pins and write build.zig.zon. With no
+    \\arguments, update every eligible direct dependency. A named dependency
+    \\may name a tag, a branch, or a commit after @. Tag pins move to the
+    \\newest compatible release; --latest crosses a major version, or a 0.x
+    \\minor. Commit pins stay frozen unless named with a ref. Branch pins
+    \\re-fetch the same ref and update the hash. Path and unknown dependencies
+    \\are skipped.
+    \\
+    \\Options:
+    \\  -n, --dry-run  Report the plan without writing build.zig.zon
+    \\      --latest   Allow a tag to move to the newest release
     \\  -h, --help     Show this help
     \\
 ;
@@ -257,6 +302,8 @@ pub fn runCli(
         .gc => runGc(ctx, rest, stdout, stderr),
         .dedupe => runDedupe(ctx, rest, stdout, stderr),
         .status => runStatus(ctx, rest, stdout, stderr),
+        .outdated => runOutdated(ctx, rest, stdout, stderr),
+        .update => runUpdate(ctx, rest, stdout, stderr),
         .setup => runSetup(ctx, rest, stdout, stderr),
         .version => runVersion(stdout),
         .help => runHelp(rest, stdout, stderr),
@@ -293,6 +340,8 @@ fn runHelp(argv: []const []const u8, stdout: *Io.Writer, stderr: *Io.Writer) !u8
         .gc => gc_help,
         .dedupe => dedupe_help,
         .status => status_help,
+        .outdated => outdated_help,
+        .update => update_help,
         .setup => setup_help,
         .version => version_help,
         .help => help_help,
@@ -983,6 +1032,263 @@ fn formatSize(out: *Io.Writer, bytes: u64) !void {
     try units.writeSize(out, bytes);
 }
 
+fn runOutdated(ctx: Context, rest: []const []const u8, stdout: *Io.Writer, stderr: *Io.Writer) !u8 {
+    var check = false;
+    var cursor: cli.Args = .fromSlice(rest);
+    while (cursor.next()) |tok| switch (tok) {
+        .positional => |value| {
+            try stderr.print("shed outdated: unexpected argument '{s}'\n", .{value});
+            try printHint(stderr, "outdated", "options");
+            return 1;
+        },
+        .option => |opt| {
+            if (opt.isSwitch("check", null)) {
+                check = true;
+            } else if (opt.isSwitch("help", 'h')) {
+                try stdout.writeAll(outdated_help);
+                return 0;
+            } else {
+                try stderr.print("shed outdated: unknown option '{f}'\n", .{opt});
+                try printHint(stderr, "outdated", "options");
+                return 1;
+            }
+        },
+    };
+
+    const manifest_data = (try loadManifestFor(ctx, "outdated", stderr)) orelse return 1;
+    const rules = (try loadRulesFor(ctx, "outdated", stderr)) orelse return 1;
+    const backend = deps.processBackend("");
+    const report = try deps.probe(ctx.arena, ctx.io, &backend, &manifest_data, rules);
+    if (report.rows.len == 0) {
+        try stdout.writeAll("no dependencies in build.zig.zon\n");
+        return 0;
+    }
+    try writeOutdatedTable(ctx, stdout, report.rows);
+    for (report.rows) |row| {
+        if (row.state == .failed) {
+            if (row.message) |message| {
+                try stderr.print("shed outdated: {s}: {s}\n", .{ row.key, message });
+            }
+        }
+    }
+    if (report.errors > 0) return 1;
+    if (check and report.updates > 0) return 1;
+    return 0;
+}
+
+fn writeOutdatedTable(ctx: Context, out: *Io.Writer, rows: []const deps.Row) !void {
+    var name_width: usize = "name".len;
+    var pin_width: usize = "pin".len;
+    var current_width: usize = "current".len;
+    var latest_width: usize = "latest".len;
+    for (rows) |row| {
+        name_width = @max(name_width, row.key.len);
+        pin_width = @max(pin_width, row.kind.label().len);
+        current_width = @max(current_width, row.current.len);
+        latest_width = @max(latest_width, row.latest.len);
+    }
+
+    try writeLeft(out, ctx.palette, .bold, "name", name_width);
+    try out.writeAll("  ");
+    try writeLeft(out, ctx.palette, .bold, "pin", pin_width);
+    try out.writeAll("  ");
+    try writeLeft(out, ctx.palette, .bold, "current", current_width);
+    try out.writeAll("  ");
+    try writeLeft(out, ctx.palette, .bold, "latest", latest_width);
+    try out.writeAll("  ");
+    try ctx.palette.paint(out, .bold, "status");
+    try out.writeByte('\n');
+
+    for (rows) |row| {
+        try writeLeft(out, ctx.palette, .plain, row.key, name_width);
+        try out.writeAll("  ");
+        try writeLeft(out, ctx.palette, .plain, row.kind.label(), pin_width);
+        try out.writeAll("  ");
+        try writeLeft(out, ctx.palette, .plain, row.current, current_width);
+        try out.writeAll("  ");
+        try writeLeft(out, ctx.palette, .plain, row.latest, latest_width);
+        try out.writeAll("  ");
+        try ctx.palette.paint(out, rowStateStyle(row.state), row.state.label());
+        try out.writeByte('\n');
+    }
+}
+
+fn rowStateStyle(state: deps.RowState) term.Style {
+    return switch (state) {
+        .current => .plain,
+        .update => .green,
+        .newer => .yellow,
+        .failed => .red,
+        .frozen, .floating, .pinned, .path, .unknown => .dim,
+    };
+}
+
+fn runUpdate(ctx: Context, rest: []const []const u8, stdout: *Io.Writer, stderr: *Io.Writer) !u8 {
+    var dry_run = false;
+    var latest = false;
+    var requests: ArrayList(deps.Request) = .empty;
+    var cursor: cli.Args = .fromSlice(rest);
+    while (cursor.next()) |tok| switch (tok) {
+        .positional => |value| {
+            const request = deps.parseRequest(value) catch {
+                try stderr.print(
+                    "shed update: invalid dependency '{s}'; use dep or dep@ref\n",
+                    .{value},
+                );
+                try printHint(stderr, "update", "options");
+                return 1;
+            };
+            try requests.append(ctx.arena, request);
+        },
+        .option => |opt| {
+            if (opt.isSwitch("dry-run", 'n')) {
+                dry_run = true;
+            } else if (opt.isSwitch("latest", null)) {
+                latest = true;
+            } else if (opt.isSwitch("help", 'h')) {
+                try stdout.writeAll(update_help);
+                return 0;
+            } else {
+                try stderr.print("shed update: unknown option '{f}'\n", .{opt});
+                try printHint(stderr, "update", "options");
+                return 1;
+            }
+        },
+    };
+
+    const manifest_data = (try loadManifestFor(ctx, "update", stderr)) orelse return 1;
+    for (requests.items, 0..) |request, i| {
+        if (deps.findDep(&manifest_data, request.key) == null) {
+            try stderr.print(
+                "shed update: no dependency named '{s}' in {s}\n",
+                .{ request.key, manifest_data.path },
+            );
+            return 1;
+        }
+        for (requests.items[0..i]) |previous| {
+            if (mem.eql(u8, previous.key, request.key)) {
+                try stderr.print("shed update: dependency '{s}' is named twice\n", .{request.key});
+                return 1;
+            }
+        }
+    }
+    const rules = (try loadRulesFor(ctx, "update", stderr)) orelse return 1;
+    const zig = wrap.resolveZig(
+        ctx.arena,
+        ctx.io,
+        ctx.env,
+        ctx.cwd,
+        ctx.self_exe,
+        ctx.zig_exe,
+    ) catch |err| switch (err) {
+        error.ZigNotFound => {
+            try stderr.writeAll("shed update: cannot find zig; set SHED_ZIG or put zig on PATH\n");
+            return 1;
+        },
+        else => return err,
+    };
+    const backend = deps.processBackend(zig);
+    const project_dir = Io.Dir.path.dirname(manifest_data.path) orelse ctx.cwd;
+    const result = try deps.plan(
+        ctx.arena,
+        ctx.io,
+        &backend,
+        &manifest_data,
+        rules,
+        requests.items,
+        project_dir,
+        .{ .latest = latest },
+    );
+
+    if (!dry_run and result.changes.len > 0) {
+        var edits: ArrayList(manifest.Change) = .empty;
+        for (result.changes) |change| {
+            try edits.append(ctx.arena, .{
+                .dep_index = change.dep_index,
+                .url = change.new_url,
+                .hash = change.new_hash,
+            });
+        }
+        const rendered = try manifest_data.render(ctx.arena, edits.items);
+        try Io.Dir.cwd().writeFile(ctx.io, .{
+            .sub_path = manifest_data.path,
+            .data = rendered,
+        });
+    }
+
+    try writeUpdateReport(stdout, stderr, requests.items.len > 0, dry_run, result);
+    return if (result.errors > 0) 1 else 0;
+}
+
+fn writeUpdateReport(
+    stdout: *Io.Writer,
+    stderr: *Io.Writer,
+    named: bool,
+    dry_run: bool,
+    result: deps.Plan,
+) !void {
+    const verb = if (dry_run) "would update" else "updated";
+    for (result.changes) |change| {
+        if (change.old_url != null and mem.eql(u8, change.old_url.?, change.new_url)) {
+            try stdout.print(
+                "{s} {s} {s} (hash changed)\n",
+                .{ verb, change.key, change.new_label },
+            );
+        } else {
+            try stdout.print(
+                "{s} {s} {s} -> {s}\n",
+                .{ verb, change.key, change.old_label, change.new_label },
+            );
+        }
+    }
+
+    var noted = false;
+    for (result.notes) |note| switch (note.outcome) {
+        .current => if (named) {
+            try stdout.print("{s} {s}\n", .{ note.key, note.reason });
+        },
+        .failed => {
+            noted = true;
+            try stderr.print("shed update: {s}: {s}\n", .{ note.key, note.reason });
+        },
+        else => {
+            noted = true;
+            try stdout.print("{s}: {s}\n", .{ note.key, note.reason });
+        },
+    };
+    if (result.changes.len == 0 and !named and !noted) {
+        try stdout.writeAll("all dependencies are up to date\n");
+    }
+}
+
+fn loadManifestFor(ctx: Context, command: []const u8, stderr: *Io.Writer) !?manifest.Manifest {
+    const root = manifest.findRoot(ctx.arena, ctx.io, ctx.cwd) catch |err| switch (err) {
+        error.ManifestNotFound => {
+            try stderr.print("shed {s}: no build.zig.zon found above {s}\n", .{ command, ctx.cwd });
+            return null;
+        },
+        else => return err,
+    };
+    const path = try Io.Dir.path.join(ctx.arena, &.{ root, "build.zig.zon" });
+    return manifest.load(ctx.arena, ctx.io, path) catch |err| switch (err) {
+        error.InvalidManifest => {
+            try stderr.print("shed {s}: invalid manifest {s}\n", .{ command, path });
+            return null;
+        },
+        else => return err,
+    };
+}
+
+fn loadRulesFor(ctx: Context, command: []const u8, stderr: *Io.Writer) !?[]const pins.Rule {
+    return pins.loadRules(ctx.arena, ctx.io, ctx.env, ctx.cwd) catch |err| switch (err) {
+        error.InvalidConfig => {
+            try stderr.print("shed {s}: invalid dependency mapping config\n", .{command});
+            return null;
+        },
+        else => return err,
+    };
+}
+
 fn runSetup(ctx: Context, rest: []const []const u8, stdout: *Io.Writer, stderr: *Io.Writer) !u8 {
     var cursor: cli.Args = .fromSlice(rest);
     while (cursor.next()) |tok| switch (tok) {
@@ -1129,6 +1435,42 @@ test "help status prints status help" {
     try testing.expectEqual(@as(u8, 0), code);
     try testing.expectStringStartsWith(out_writer.buffered(), "Usage: shed status");
     try testing.expect(mem.find(u8, out_writer.buffered(), "idle") != null);
+}
+
+test "help update and outdated print their commands" {
+    var arena_state: ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const io = testing.io;
+    var env: EnvironMap = .init(arena);
+
+    var out_buf: [4096]u8 = undefined;
+    var out_writer: Io.Writer = .fixed(&out_buf);
+    var err_buf: [1024]u8 = undefined;
+    var err_writer: Io.Writer = .fixed(&err_buf);
+
+    const code = try runCli(.{
+        .io = io,
+        .arena = arena,
+        .env = &env,
+        .cwd = "/",
+        .self_exe = null,
+    }, "shed", &.{ "help", "update" }, &out_writer, &err_writer);
+    try testing.expectEqual(@as(u8, 0), code);
+    try testing.expectStringStartsWith(out_writer.buffered(), "Usage: shed update");
+    try testing.expect(mem.find(u8, out_writer.buffered(), "--latest") != null);
+
+    out_writer.end = 0;
+    const outdated = try runCli(.{
+        .io = io,
+        .arena = arena,
+        .env = &env,
+        .cwd = "/",
+        .self_exe = null,
+    }, "shed", &.{ "help", "outdated" }, &out_writer, &err_writer);
+    try testing.expectEqual(@as(u8, 0), outdated);
+    try testing.expectStringStartsWith(out_writer.buffered(), "Usage: shed outdated");
+    try testing.expect(mem.find(u8, out_writer.buffered(), "--check") != null);
 }
 
 test "unknown command fails" {
