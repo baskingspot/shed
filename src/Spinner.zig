@@ -153,10 +153,11 @@ test "disabled spinner writes nothing" {
     defer tmp.cleanup();
 
     const file = try tmp.dir.createFile(io, "out", .{ .truncate = true });
+    defer file.close(io);
     var spinner: Spinner = try .init(arena, io, file, false);
+    defer spinner.finish();
     spinner.setLabel("checking stdx");
     spinner.finish();
-    file.close(io);
 
     const data = try tmp.dir.readFileAlloc(io, "out", arena, .limited(1024));
     try testing.expectEqual(@as(usize, 0), data.len);
@@ -171,12 +172,13 @@ test "enabled spinner draws a frame and clears it" {
     defer tmp.cleanup();
 
     const file = try tmp.dir.createFile(io, "out", .{ .truncate = true });
+    defer file.close(io);
     var spinner: Spinner = try .init(arena, io, file, true);
+    defer spinner.finish();
     spinner.frame_interval = Io.Duration.fromMilliseconds(5);
     spinner.setLabel("checking stdx");
     try waitForWrite(&spinner, io);
     spinner.finish();
-    file.close(io);
 
     const data = try tmp.dir.readFileAlloc(io, "out", arena, .limited(1024));
     try testing.expect(mem.find(u8, data, "checking stdx") != null);
@@ -200,7 +202,9 @@ test "finish cancels a waiting spinner without waiting for the frame interval" {
     defer tmp.cleanup();
 
     const file = try tmp.dir.createFile(io, "out", .{ .truncate = true });
+    defer file.close(io);
     var spinner: Spinner = try .init(arena, io, file, true);
+    defer spinner.finish();
     spinner.frame_interval = Io.Duration.fromSeconds(5);
     spinner.setLabel("checking stdx");
     try waitUntilWaiting(&spinner, io);
@@ -215,7 +219,6 @@ test "finish cancels a waiting spinner without waiting for the frame interval" {
         error.Timeout, error.Canceled => outcome = .timed_out,
     };
     finisher.join();
-    file.close(io);
 
     try testing.expectEqual(Outcome.within_watchdog, outcome);
     const data = try tmp.dir.readFileAlloc(io, "out", arena, .limited(1024));
