@@ -6,7 +6,9 @@
 
 const std = @import("std");
 const ArrayList = std.ArrayList;
+const atomic = std.atomic;
 const ArenaAllocator = std.heap.ArenaAllocator;
+const page_allocator = std.heap.page_allocator;
 const Io = std.Io;
 const mem = std.mem;
 const Allocator = mem.Allocator;
@@ -21,6 +23,15 @@ pub const RefsResult = union(enum) {
     failed: []const u8,
 };
 
+const LookupResult = anyerror!RefsResult;
+const LookupMap = std.array_hash_map.String(LookupResult);
+const max_lookup_workers = 8;
+
+pub const Concurrency = enum {
+    serial,
+    concurrent,
+};
+
 pub const HashResult = union(enum) {
     ok: []const u8,
     failed: []const u8,
@@ -29,6 +40,9 @@ pub const HashResult = union(enum) {
 pub const Backend = struct {
     ctx: ?*anyopaque,
     zig: []const u8,
+    /// `.concurrent` permits `probe` to run `ls_remote` on several threads
+    /// at once. The callback must then be safe for concurrent calls.
+    concurrency: Concurrency,
     ls_remote: *const fn (
         self: *const Backend,
         arena: Allocator,
@@ -48,6 +62,7 @@ pub fn processBackend(zig: []const u8) Backend {
     return .{
         .ctx = null,
         .zig = zig,
+        .concurrency = .concurrent,
         .ls_remote = runGit,
         .fetch_hash = runZigFetch,
     };
@@ -191,6 +206,10 @@ pub fn probe(
     progress: Progress,
 ) !ProbeReport {
     var cache: RefCache = .{ .progress = progress };
+    switch (backend.concurrency) {
+        .serial => {},
+        .concurrent => try prefetchRefs(arena, io, backend, &cache, manifest_data, rules),
+    }
     var rows: ArrayList(Row) = .empty;
     var updates: u32 = 0;
     var errors: u32 = 0;
@@ -206,6 +225,115 @@ pub fn probe(
         .updates = updates,
         .errors = errors,
     };
+}
+
+const LookupSlot = struct {
+    arena: ArenaAllocator,
+    result: LookupResult,
+};
+
+const LookupContext = struct {
+    io: Io,
+    backend: *const Backend,
+    repos: []const []const u8,
+    slots: []LookupSlot,
+    next: atomic.Value(usize) = .init(0),
+
+    fn worker(self: *LookupContext) void {
+        while (self.nextIndex()) |index| {
+            const slot = &self.slots[index];
+            const result = self.backend.ls_remote(
+                self.backend,
+                slot.arena.allocator(),
+                self.io,
+                self.repos[index],
+            );
+            slot.result = result;
+            if (result) |_| {
+                continue;
+            } else |err| {
+                if (err == error.Canceled) return;
+            }
+        }
+    }
+
+    fn nextIndex(self: *LookupContext) ?usize {
+        const index = self.next.fetchAdd(1, .monotonic);
+        return if (index < self.repos.len) index else null;
+    }
+};
+
+fn cloneRefs(arena: Allocator, refs: pins.Refs) !pins.Refs {
+    const tags = try arena.dupe(pins.Tag, refs.tags);
+    for (tags) |*tag| {
+        tag.name = try arena.dupe(u8, tag.name);
+        tag.sha = try arena.dupe(u8, tag.sha);
+    }
+    const heads = try arena.dupe(pins.Tag, refs.heads);
+    for (heads) |*entry| {
+        entry.name = try arena.dupe(u8, entry.name);
+        entry.sha = try arena.dupe(u8, entry.sha);
+    }
+    const head = if (refs.head) |sha| try arena.dupe(u8, sha) else null;
+    return .{ .tags = tags, .heads = heads, .head = head };
+}
+
+fn cloneResult(arena: Allocator, result: RefsResult) !RefsResult {
+    return switch (result) {
+        .failed => |message| .{ .failed = try arena.dupe(u8, message) },
+        .ok => |refs| .{ .ok = try cloneRefs(arena, refs) },
+    };
+}
+
+fn prefetchRefs(
+    arena: Allocator,
+    io: Io,
+    backend: *const Backend,
+    cache: *RefCache,
+    manifest_data: *const manifest.Manifest,
+    rules: []const pins.Rule,
+) !void {
+    var repos: LookupMap = .empty;
+    for (manifest_data.deps) |dep| {
+        const pin = try pins.classify(arena, rules, dep);
+        if (pin.kind != .tag and pin.kind != .ref) continue;
+        const repo = pin.repo orelse continue;
+        const gop = try repos.getOrPut(arena, repo);
+        if (!gop.found_existing) gop.value_ptr.* = error.Canceled;
+    }
+    if (repos.count() == 0) return;
+    cache.progress.report("checking dependencies");
+
+    const keys = repos.keys();
+    const slots = try arena.alloc(LookupSlot, keys.len);
+    defer {
+        for (slots) |*slot| slot.arena.deinit();
+    }
+    for (slots) |*slot| {
+        slot.* = .{ .arena = .init(page_allocator), .result = error.Canceled };
+    }
+    var context: LookupContext = .{
+        .io = io,
+        .backend = backend,
+        .repos = keys,
+        .slots = slots,
+    };
+    const workers = @min(keys.len, max_lookup_workers);
+    var started: usize = 0;
+    if (workers > 1) {
+        var group: Io.Group = .init;
+        defer group.cancel(io);
+        while (started < workers) {
+            group.concurrent(io, LookupContext.worker, .{&context}) catch break;
+            started += 1;
+        }
+        if (started > 0) try group.await(io);
+    }
+    if (started == 0) context.worker();
+    for (keys, 0..) |repo, index| {
+        const result = try slots[index].result;
+        try cache.map.put(arena, repo, try cloneResult(arena, result));
+    }
 }
 
 fn probeOne(
@@ -756,6 +884,135 @@ test "probe reports tag updates, frozen commits, floating branches, and skipped 
     try testing.expectEqual(RowState.unknown, report.rows[5].state);
 }
 
+test "probe propagates a canceled lookup" {
+    var arena_state: ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const io = testing.io;
+
+    const source =
+        \\.{
+        \\    .name = .demo,
+        \\    .dependencies = .{
+        \\        .cli = .{
+        \\            .url = "https://baskingspot.dev/cli/v0.4.0.tar.gz",
+        \\            .hash = "cli-0.4.0-abc",
+        \\        },
+        \\    },
+        \\}
+    ;
+    const parsed: manifest.Manifest = try .parse(arena, "build.zig.zon", source);
+    const Cancel = struct {
+        fn lsRemote(
+            _: *const Backend,
+            _: Allocator,
+            _: Io,
+            _: []const u8,
+        ) anyerror!RefsResult {
+            return error.Canceled;
+        }
+
+        fn fetchHash(
+            _: *const Backend,
+            _: Allocator,
+            _: Io,
+            _: []const u8,
+            _: []const u8,
+        ) anyerror!HashResult {
+            return .{ .failed = "unused" };
+        }
+    };
+    const backend: Backend = .{
+        .ctx = null,
+        .zig = "",
+        .concurrency = .serial,
+        .ls_remote = Cancel.lsRemote,
+        .fetch_hash = Cancel.fetchHash,
+    };
+    try testing.expectError(
+        error.Canceled,
+        probe(arena, io, &backend, &parsed, &pins.builtin_rules, Progress.none),
+    );
+}
+
+test "probe bounds concurrent lookups and keeps duplicate and manifest order" {
+    var arena_state: ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const io = testing.io;
+
+    var source_buf: [4096]u8 = undefined;
+    var source_writer: Io.Writer = .fixed(&source_buf);
+    try source_writer.writeAll(".{\n    .name = .demo,\n    .dependencies = .{\n");
+    for (0..LookupHarness.repo_count) |i| {
+        try source_writer.print(
+            "        .r{d} = .{{\n" ++
+                "            .url = \"git+https://example.test/r{d}#v0.1.0\",\n" ++
+                "            .hash = \"r{d}-0.1.0-abc\",\n" ++
+                "        }},\n",
+            .{ i, i, i },
+        );
+    }
+    try source_writer.writeAll(
+        \\        .duplicate = .{
+        \\            .url = "git+https://example.test/r3#v0.2.0",
+        \\            .hash = "duplicate-0.2.0-abc",
+        \\        },
+        \\    },
+        \\}
+        \\
+    );
+    const parsed: manifest.Manifest = try .parse(arena, "build.zig.zon", source_writer.buffered());
+    var state: LookupHarness.State = .{};
+    const backend = LookupHarness.backend(&state);
+    const rules: []const pins.Rule = &pins.builtin_rules;
+    var future = try io.concurrent(probe, .{
+        arena,
+        io,
+        &backend,
+        &parsed,
+        rules,
+        Progress.none,
+    });
+    defer {
+        if (future.cancel(io)) |_| {} else |_| {}
+    }
+    const watchdog: Io.Timeout = .{
+        .duration = .{ .raw = Io.Duration.fromSeconds(5), .clock = .awake },
+    };
+    for (0..max_lookup_workers) |index| {
+        try state.started[index].waitTimeout(io, watchdog);
+    }
+    try testing.expectEqual(@as(u32, max_lookup_workers), state.active.load(.acquire));
+    try testing.expectEqual(@as(u32, max_lookup_workers), state.calls.load(.acquire));
+
+    var index: usize = max_lookup_workers;
+    while (index > 0) {
+        index -= 1;
+        state.release[index].set(io);
+        try state.finished[index].waitTimeout(io, watchdog);
+    }
+    for (max_lookup_workers..LookupHarness.repo_count) |tail| {
+        try state.started[tail].waitTimeout(io, watchdog);
+        state.release[tail].set(io);
+        try state.finished[tail].waitTimeout(io, watchdog);
+    }
+    const report = try future.await(io);
+    try testing.expectEqual(@as(u32, LookupHarness.repo_count), state.calls.load(.acquire));
+    try testing.expectEqual(@as(u32, max_lookup_workers), state.peak.load(.acquire));
+    try testing.expect(state.peak.load(.acquire) <= @as(u32, max_lookup_workers));
+    try testing.expectEqual(@as(usize, 11), report.rows.len);
+    for (report.rows[0..LookupHarness.repo_count], 0..) |row, i| {
+        const key = try arena.print("r{d}", .{i});
+        try testing.expectEqualStrings(key, row.key);
+        try testing.expectEqual(RowState.update, row.state);
+        try testing.expectEqualStrings("v0.2.0", row.latest);
+    }
+    try testing.expectEqualStrings("duplicate", report.rows[LookupHarness.repo_count].key);
+    try testing.expectEqual(RowState.current, report.rows[LookupHarness.repo_count].state);
+    try testing.expectEqualStrings("v0.2.0", report.rows[LookupHarness.repo_count].current);
+}
+
 test "plan updates compatible tags, ignores frozen commits, and writes the manifest" {
     var arena_state: ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
@@ -1030,6 +1287,68 @@ test "parseRequest reads a name and an optional ref" {
     try testing.expectError(error.InvalidRequest, parseRequest("stdx@"));
 }
 
+const LookupHarness = struct {
+    const repo_count = 10;
+
+    const State = struct {
+        active: atomic.Value(u32) = .init(0),
+        peak: atomic.Value(u32) = .init(0),
+        calls: atomic.Value(u32) = .init(0),
+        started: [repo_count]Io.Event = @splat(.unset),
+        release: [repo_count]Io.Event = @splat(.unset),
+        finished: [repo_count]Io.Event = @splat(.unset),
+    };
+
+    const refs_text =
+        "1111111111111111111111111111111111111111 refs/tags/v0.1.0\n" ++
+        "2222222222222222222222222222222222222222 refs/tags/v0.2.0\n";
+
+    fn backend(state: *State) Backend {
+        return .{
+            .ctx = @ptrCast(state),
+            .zig = "",
+            .concurrency = .concurrent,
+            .ls_remote = lsRemote,
+            .fetch_hash = fetchHash,
+        };
+    }
+
+    fn lsRemote(
+        backend_self: *const Backend,
+        arena: Allocator,
+        io: Io,
+        repo: []const u8,
+    ) anyerror!RefsResult {
+        const state: *State = @ptrCast(@alignCast(backend_self.ctx.?));
+        const prefix = "https://example.test/r";
+        if (!mem.startsWith(u8, repo, prefix)) return .{ .failed = "unexpected repo" };
+        const suffix = repo[prefix.len..];
+        if (suffix.len != 1 or suffix[0] < '0' or suffix[0] > '9') {
+            return .{ .failed = "unexpected repo" };
+        }
+        const index: usize = suffix[0] - '0';
+        _ = state.calls.fetchAdd(1, .monotonic);
+        const active = state.active.fetchAdd(1, .acq_rel) + 1;
+        _ = state.peak.fetchMax(active, .monotonic);
+        defer _ = state.active.fetchSub(1, .acq_rel);
+        state.started[index].set(io);
+        try state.release[index].wait(io);
+        const result: RefsResult = .{ .ok = try pins.parseRefs(arena, refs_text) };
+        state.finished[index].set(io);
+        return result;
+    }
+
+    fn fetchHash(
+        _: *const Backend,
+        _: Allocator,
+        _: Io,
+        _: []const u8,
+        _: []const u8,
+    ) anyerror!HashResult {
+        return .{ .failed = "unused" };
+    }
+};
+
 const Fake = struct {
     const RefEntry = struct { repo: []const u8, text: []const u8 };
     const HashEntry = struct { url: []const u8, hash: []const u8 };
@@ -1042,6 +1361,7 @@ const Fake = struct {
         return .{
             .ctx = @ptrCast(@constCast(self)),
             .zig = "",
+            .concurrency = .serial,
             .ls_remote = lsRemote,
             .fetch_hash = fetchHash,
         };

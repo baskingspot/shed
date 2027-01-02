@@ -5,6 +5,10 @@ All notable changes to shed are recorded here. The format follows
 
 ## [Unreleased]
 
+### Changed
+
+- `shed outdated` checks upstream repositories concurrently, up to 8 at a time, while keeping dependency rows in manifest order.
+
 ### Fixed
 
 - `shed status`, `shed gc`, `shed dedupe`, `shed outdated`, and `shed update` no longer wait up to 80 ms for the terminal spinner to stop when work finishes early.
