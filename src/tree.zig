@@ -141,6 +141,8 @@ fn measureStatus(io: Io, path: []const u8) Io.Cancelable!StatusSize {
 
 fn WalkContext(comptime T: type) type {
     return struct {
+        const Self = @This();
+
         io: Io,
         paths: []const []const u8,
         out: []T,
@@ -148,7 +150,7 @@ fn WalkContext(comptime T: type) type {
         next: atomic.Value(usize) = .init(0),
         canceled: atomic.Value(bool) = .init(false),
 
-        fn worker(self: *@This()) void {
+        fn worker(self: *Self) void {
             while (self.nextIndex()) |index| {
                 self.out[index] = self.measure(self.io, self.paths[index]) catch {
                     self.canceled.store(true, .release);
@@ -157,7 +159,7 @@ fn WalkContext(comptime T: type) type {
             }
         }
 
-        fn nextIndex(self: *@This()) ?usize {
+        fn nextIndex(self: *Self) ?usize {
             const index = self.next.fetchAdd(1, .monotonic);
             return if (index < self.paths.len) index else null;
         }
