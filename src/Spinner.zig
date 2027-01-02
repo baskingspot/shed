@@ -28,12 +28,12 @@ const frames = [_][]const u8{
     "⠇",
     "⠏",
 };
-const frame_interval = Io.Duration.fromMilliseconds(80);
+const default_frame_interval = Io.Duration.fromMilliseconds(80);
 const label_max = 96;
 
 const State = struct {
     mutex: Io.Mutex = .init,
-    stop: bool = false,
+    stop: Io.Event = .unset,
     wrote: bool = false,
     label: [label_max]u8 = undefined,
     label_len: usize = 0,
@@ -44,6 +44,8 @@ file: Io.File,
 state: *State,
 thread: ?Thread,
 enabled: bool,
+/// Time between frame writes.
+frame_interval: Io.Duration,
 
 pub fn init(arena: Allocator, io: Io, file: Io.File, enabled: bool) !Spinner {
     const state = try arena.create(State);
@@ -54,6 +56,7 @@ pub fn init(arena: Allocator, io: Io, file: Io.File, enabled: bool) !Spinner {
         .state = state,
         .thread = null,
         .enabled = enabled,
+        .frame_interval = default_frame_interval,
     };
 }
 
@@ -66,7 +69,12 @@ pub fn setLabel(self: *Spinner, label: []const u8) void {
     self.state.label_len = len;
     self.state.mutex.unlock(self.io);
     if (self.thread != null) return;
-    self.thread = Thread.spawn(.{}, loop, .{ self.state, self.io, self.file }) catch {
+    self.thread = Thread.spawn(.{}, loop, .{
+        self.state,
+        self.io,
+        self.file,
+        self.frame_interval,
+    }) catch {
         self.enabled = false;
         return;
     };
@@ -77,9 +85,7 @@ pub fn finish(self: *Spinner) void {
     const thread = self.thread orelse return;
     self.thread = null;
     self.enabled = false;
-    self.state.mutex.lockUncancelable(self.io);
-    self.state.stop = true;
-    self.state.mutex.unlock(self.io);
+    self.state.stop.set(self.io);
     thread.join();
     self.state.mutex.lockUncancelable(self.io);
     const wrote = self.state.wrote;
@@ -91,17 +97,20 @@ pub fn finish(self: *Spinner) void {
     }
 }
 
-fn loop(state: *State, io: Io, file: Io.File) void {
+fn loop(state: *State, io: Io, file: Io.File, interval: Io.Duration) void {
     var frame: usize = 0;
+    const timeout: Io.Timeout = .{ .duration = .{ .raw = interval, .clock = .awake } };
     while (true) {
-        io.sleep(frame_interval, .awake) catch return;
+        state.stop.waitTimeout(io, timeout) catch |err| switch (err) {
+            error.Timeout => {},
+            error.Canceled => return,
+        };
+        if (state.stop.isSet()) return;
         var label_buf: [label_max]u8 = undefined;
         state.mutex.lockUncancelable(io);
-        const stop = state.stop;
         const len = state.label_len;
         @memcpy(label_buf[0..len], state.label[0..len]);
         state.mutex.unlock(io);
-        if (stop) return;
 
         var line_buf: [label_max + 32]u8 = undefined;
         var writer: Io.Writer = .fixed(&line_buf);
@@ -112,6 +121,27 @@ fn loop(state: *State, io: Io, file: Io.File) void {
         state.mutex.unlock(io);
         frame = (frame + 1) % frames.len;
     }
+}
+
+fn waitForWrite(spinner: *Spinner, io: Io) !void {
+    var attempts: u32 = 0;
+    while (attempts < 5_000) : (attempts += 1) {
+        spinner.state.mutex.lockUncancelable(io);
+        const wrote = spinner.state.wrote;
+        spinner.state.mutex.unlock(io);
+        if (wrote) return;
+        try io.sleep(Io.Duration.fromMilliseconds(1), .awake);
+    }
+    return error.TestTimeout;
+}
+
+fn waitUntilWaiting(spinner: *Spinner, io: Io) !void {
+    var attempts: u32 = 0;
+    while (attempts < 1_000) : (attempts += 1) {
+        if (@atomicLoad(Io.Event, &spinner.state.stop, .acquire) == .waiting) return;
+        try io.sleep(Io.Duration.fromMilliseconds(1), .awake);
+    }
+    return error.TestTimeout;
 }
 
 test "disabled spinner writes nothing" {
@@ -142,12 +172,52 @@ test "enabled spinner draws a frame and clears it" {
 
     const file = try tmp.dir.createFile(io, "out", .{ .truncate = true });
     var spinner: Spinner = try .init(arena, io, file, true);
+    spinner.frame_interval = Io.Duration.fromMilliseconds(5);
     spinner.setLabel("checking stdx");
-    try io.sleep(Io.Duration.fromMilliseconds(300), .awake);
+    try waitForWrite(&spinner, io);
     spinner.finish();
     file.close(io);
 
     const data = try tmp.dir.readFileAlloc(io, "out", arena, .limited(1024));
     try testing.expect(mem.find(u8, data, "checking stdx") != null);
     try testing.expectStringEndsWith(data, "\r\x1b[2K");
+}
+
+test "finish cancels a waiting spinner without waiting for the frame interval" {
+    const Outcome = enum { within_watchdog, timed_out };
+    const Finish = struct {
+        fn run(spinner: *Spinner, io: Io, done: *Io.Event) void {
+            spinner.finish();
+            done.set(io);
+        }
+    };
+
+    var arena_state: ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const file = try tmp.dir.createFile(io, "out", .{ .truncate = true });
+    var spinner: Spinner = try .init(arena, io, file, true);
+    spinner.frame_interval = Io.Duration.fromSeconds(5);
+    spinner.setLabel("checking stdx");
+    try waitUntilWaiting(&spinner, io);
+
+    var done: Io.Event = .unset;
+    const finisher: Thread = try .spawn(.{}, Finish.run, .{ &spinner, io, &done });
+    const watchdog: Io.Timeout = .{
+        .duration = .{ .raw = Io.Duration.fromSeconds(1), .clock = .awake },
+    };
+    var outcome: Outcome = .within_watchdog;
+    done.waitTimeout(io, watchdog) catch |err| switch (err) {
+        error.Timeout, error.Canceled => outcome = .timed_out,
+    };
+    finisher.join();
+    file.close(io);
+
+    try testing.expectEqual(Outcome.within_watchdog, outcome);
+    const data = try tmp.dir.readFileAlloc(io, "out", arena, .limited(1024));
+    try testing.expectEqual(@as(usize, 0), data.len);
 }

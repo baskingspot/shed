@@ -5,6 +5,10 @@ All notable changes to shed are recorded here. The format follows
 
 ## [Unreleased]
 
+### Fixed
+
+- `shed status`, `shed gc`, `shed dedupe`, `shed outdated`, and `shed update` no longer wait up to 80 ms for the terminal spinner to stop when work finishes early.
+
 ## [0.3.0] - 2027-01-01
 
 ### Added
