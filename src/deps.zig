@@ -24,7 +24,7 @@ pub const RefsResult = union(enum) {
 };
 
 const LookupResult = anyerror!RefsResult;
-const LookupMap = std.array_hash_map.String(LookupResult);
+const LookupMap = std.array_hash_map.String(void);
 const max_lookup_workers = 8;
 
 pub const Concurrency = enum {
@@ -299,7 +299,7 @@ fn prefetchRefs(
         if (pin.kind != .tag and pin.kind != .ref) continue;
         const repo = pin.repo orelse continue;
         const gop = try repos.getOrPut(arena, repo);
-        if (!gop.found_existing) gop.value_ptr.* = error.Canceled;
+        if (!gop.found_existing) gop.value_ptr.* = {};
     }
     if (repos.count() == 0) return;
     cache.progress.report("checking dependencies");
@@ -974,7 +974,7 @@ test "probe bounds concurrent lookups and keeps duplicate and manifest order" {
         rules,
         Progress.none,
     });
-    defer {
+    errdefer {
         if (future.cancel(io)) |_| {} else |_| {}
     }
     const watchdog: Io.Timeout = .{
@@ -1011,6 +1011,51 @@ test "probe bounds concurrent lookups and keeps duplicate and manifest order" {
     try testing.expectEqualStrings("duplicate", report.rows[LookupHarness.repo_count].key);
     try testing.expectEqual(RowState.current, report.rows[LookupHarness.repo_count].state);
     try testing.expectEqualStrings("v0.2.0", report.rows[LookupHarness.repo_count].current);
+}
+
+test "probe cancellation stops concurrent lookups" {
+    var arena_state: ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const io = testing.io;
+
+    const source =
+        \\.{
+        \\    .name = .demo,
+        \\    .dependencies = .{
+        \\        .r0 = .{
+        \\            .url = "git+https://example.test/r0#v0.1.0",
+        \\            .hash = "r0-0.1.0-abc",
+        \\        },
+        \\        .r1 = .{
+        \\            .url = "git+https://example.test/r1#v0.1.0",
+        \\            .hash = "r1-0.1.0-abc",
+        \\        },
+        \\    },
+        \\}
+    ;
+    const parsed: manifest.Manifest = try .parse(arena, "build.zig.zon", source);
+    var state: LookupHarness.State = .{};
+    const backend = LookupHarness.backend(&state);
+    const rules: []const pins.Rule = &pins.builtin_rules;
+    var future = try io.concurrent(probe, .{
+        arena,
+        io,
+        &backend,
+        &parsed,
+        rules,
+        Progress.none,
+    });
+    errdefer {
+        if (future.cancel(io)) |_| {} else |_| {}
+    }
+    const watchdog: Io.Timeout = .{
+        .duration = .{ .raw = Io.Duration.fromSeconds(5), .clock = .awake },
+    };
+    try state.started[0].waitTimeout(io, watchdog);
+    try state.started[1].waitTimeout(io, watchdog);
+    try testing.expectError(error.Canceled, future.cancel(io));
+    try testing.expectEqual(@as(u32, 0), state.active.load(.acquire));
 }
 
 test "plan updates compatible tags, ignores frozen commits, and writes the manifest" {
