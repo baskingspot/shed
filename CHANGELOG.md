@@ -8,6 +8,7 @@ All notable changes to shed are recorded here. The format follows
 ### Changed
 
 - `shed outdated` checks upstream repositories concurrently, up to 8 at a time, while keeping dependency rows in manifest order.
+- `shed status`, `shed gc`, and automatic sweeps measure checkout caches concurrently while keeping output order.
 
 ### Fixed
 

@@ -133,12 +133,13 @@ pub fn collect(store: *Store, arena: Allocator, opts: Options, now_ns: i64) !Sta
     const keys = try store.listKeys(arena);
     var entries: ArrayList(Entry) = .empty;
     var total_bytes: u64 = 0;
-    for (keys) |key| {
+    const caches = try arena.alloc([]const u8, keys.len);
+    for (keys, caches) |key, *cache| cache.* = try store.cacheDir(arena, key);
+    const sizes = try tree.sizesOrZero(arena, store.io, caches);
+    for (keys, sizes) |key, size| {
         const dir = try store.entryDir(arena, key);
         const stat = Io.Dir.cwd().statFile(store.io, dir, .{}) catch continue;
         const rec = store.readRecord(arena, key);
-        const cache = try store.cacheDir(arena, key);
-        const size = tree.size(arena, store.io, cache) catch 0;
         const last_used_ns: i64 = if (rec) |r| r.last_used_ns else @intCast(stat.mtime.nanoseconds);
         const checkout: ?[]const u8 = if (rec) |r| r.checkout else null;
         const gone = if (checkout) |path| !tree.exists(store.io, path) else false;

@@ -987,10 +987,11 @@ fn collectStatus(
     var row_writer: Io.Writer = .fixed(&row_buf);
     var total: u64 = 0;
     var incomplete = false;
-    for (keys) |key| {
+    const caches = try ctx.arena.alloc([]const u8, keys.len);
+    for (keys, caches) |key, *cache| cache.* = try store.cacheDir(ctx.arena, key);
+    const sizes = try tree.statusSizes(ctx.arena, ctx.io, caches);
+    for (keys, sizes) |key, measured| {
         const rec = store.readRecord(ctx.arena, key);
-        const cache = try store.cacheDir(ctx.arena, key);
-        const measured = measureStatusSize(ctx.arena, ctx.io, cache);
         if (!measured.complete) incomplete = true;
         total +|= measured.bytes;
 
